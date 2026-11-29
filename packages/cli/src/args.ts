@@ -7,6 +7,7 @@ const booleanOptions = new Set([
   'integrate',
   'no-integrate',
   'reconcile',
+  'dry-run',
   'allow-write',
   'allow-start',
 ]);
