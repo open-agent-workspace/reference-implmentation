@@ -90,6 +90,13 @@ packages/
 └── cli/   # argument parsing, output, command dispatch, and ws binary
 ```
 
+Preview cleanup with `ws cleanup --dry-run`. Use `--run <id>` to scope the
+preview or cleanup to one run. Cleanup preserves unresolved candidates, active
+runs, dirty or locked worktrees, and worktrees whose HEAD differs from the
+recorded commit. A finished run without a candidate keeps its primary worktree
+if it contains ignored files. Git can remove ignored files inside eligible
+integrated or context worktrees, so review those paths before applying cleanup.
+
 Use `pnpm check` for the TypeScript 7 build and all unit/integration tests, or
 `pnpm test:coverage` to include Node's source coverage report. The executable
 for a repository checkout is `packages/cli/bin/ws.js` after `pnpm build`.
