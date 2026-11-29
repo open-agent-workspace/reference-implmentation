@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -109,7 +109,26 @@ await writeFile('agent-output.txt', (process.env.WS_PROMPT ?? 'missing prompt') 
   assert.equal(JSON.parse(third.stdout).status, 'COMPLETED');
   assert.equal(await exists(historyPath), true);
 
-  const cleaned = JSON.parse((await runWs(repo, ['cleanup', '--json'])).stdout);
+  const pending = JSON.parse((await runWs(repo, ['run', 'coder', 'pending', '--no-integrate', '--json'])).stdout);
+  const plan = JSON.parse((await runWs(repo, ['cleanup', '--dry-run', '--json'])).stdout);
+  assert.ok(plan.would_remove.some((item) => item.candidate === runResult.candidate));
+  assert.ok(plan.preserved.some((item) => item.candidate === pending.candidate && item.reason === 'unintegrated'));
+  assert.deepEqual(plan.removed, []);
+  assert.equal(await exists(worktree), true);
+
+  const localFile = join(worktree, 'local-only.txt');
+  await writeFile(localFile, 'local work');
+  const dirty = JSON.parse((await runWs(repo, ['cleanup', '--run', runResult.run, '--json'])).stdout);
+  assert.ok(dirty.preserved.some((item) => item.candidate === runResult.candidate && /local changes/.test(item.reason)));
+  assert.equal(await exists(localFile), true);
+  assert.deepEqual(dirty.removed, []);
+  await unlink(localFile);
+  await git(worktree, ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost', 'commit', '--allow-empty', '-qm', 'local commit']);
+  const changed = JSON.parse((await runWs(repo, ['cleanup', '--run', runResult.run, '--dry-run', '--json'])).stdout);
+  assert.ok(changed.preserved.some((item) => item.candidate === runResult.candidate && /HEAD differs/.test(item.reason)));
+  await git(worktree, ['reset', '--hard', integrated.result_commit]);
+
+  const cleaned = JSON.parse((await runWs(repo, ['cleanup', '--run', runResult.run, '--json'])).stdout);
   assert.ok(cleaned.removed.some((item) => item.candidate === runResult.candidate));
   assert.equal(await exists(worktree), false, 'integrated worktree should be removable by cleanup');
 });

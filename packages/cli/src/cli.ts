@@ -79,7 +79,7 @@ Usage:
   ws status [--reconcile] [--json]
   ws inspect <run-or-candidate-id> [--json]
   ws integrate <candidate-id> [--json]
-  ws cleanup [--json]
+  ws cleanup [--dry-run] [--run <id>] [--json]
 
 Environment:
   WS_DEBUG=1       Print stack traces for failures
@@ -530,59 +530,133 @@ async function exists(path) {
   try { await access(path); return true; } catch { return false; }
 }
 
-async function commandCleanup(options, context) {
-  rejectUnknown(options, ['json']);
-  const state = runtime(discoverWorkspace(context.cwd));
+const activeCleanupStatuses = new Set(['CREATED', 'PREPARING', 'RUNNING', 'INTEGRATING']);
+const finishedCleanupStatuses = new Set(['COMPLETED', 'FAILED', 'ORPHANED', 'CANCELLED']);
+
+function candidateWorktree(candidate) {
+  return candidate.worktree_path ?? candidate.metadata_json?.worktreePath;
+}
+
+async function commandCleanup(positionals, options, context) {
+  rejectUnknown(options, ['dry-run', 'run', 'json']);
+  if (positionals.length !== 1) throw new WorkspaceError('ws cleanup does not accept positional arguments');
+  if (options['dry-run'] !== undefined && options['dry-run'] !== true) {
+    throw new WorkspaceError('--dry-run does not accept a value');
+  }
+  const dryRun = options['dry-run'] === true;
+  const workspace = discoverWorkspace(context.cwd);
+  const paths = workspacePaths(workspace);
+  const removed: Record<string, string>[] = [];
+  const preserved: Record<string, string>[] = [];
+  const wouldRemove: Record<string, string>[] = [];
+  let orphaned = [];
+  const result = () => ({ orphaned, removed, preserved, ...(dryRun ? { would_remove: wouldRemove } : {}) });
+  if (dryRun && !(await exists(paths.databasePath))) {
+    if (options.run) throw new WorkspaceError(`Run not found: ${options.run}`);
+    output(result(), options, context);
+    return;
+  }
+  const state = dryRun ? null : runtime(workspace);
+  const store = state?.store ?? openStore(workspace, { readonly: true });
   try {
-    const orphaned = await state.runs.reconcile();
-    const removed = [];
-    const preserved = [];
-    const candidates = state.store.listCandidates();
+    if (options.run && !store.getRun(options.run)) throw new WorkspaceError(`Run not found: ${options.run}`);
+    if (state && !options.run) orphaned = await state.runs.reconcile();
+    const runs = store.listRuns();
+    const candidates = store.listCandidates();
+    const candidatePaths = new Set(candidates.map(candidateWorktree).filter(Boolean));
+    const candidateRuns = new Set(candidates.map((candidate) => candidate.run_id));
+    const runsById = new Map(runs.map((run) => [run.id, run]));
+
+    async function cleanupWorktree(item, repoPath, expectedCommit, keepIgnored = false) {
+      try {
+        if (!repoPath || !expectedCommit) throw new WorkspaceError('Recorded repository or commit is missing');
+        const worktree = item.worktree;
+        const { stdout: worktrees } = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd: repoPath });
+        const entry = worktrees.split('\0\0').map((record) => record.split('\0'))
+          .find(([location]) => location === `worktree ${worktree}`);
+        if (!entry) throw new WorkspaceError('Worktree is not registered with its recorded repository');
+        if (entry.some((field) => field === 'locked' || field.startsWith('locked '))) {
+          throw new WorkspaceError('Worktree is locked');
+        }
+        if (await repositoryRoot(repoPath) === worktree) throw new WorkspaceError('Refusing to remove canonical checkout');
+        const { stdout } = await runGit([
+          'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none',
+          ...(keepIgnored ? ['--ignored=matching'] : []),
+        ], { cwd: worktree, env: { GIT_OPTIONAL_LOCKS: '0' } });
+        if (stdout) throw new WorkspaceError(keepIgnored ? 'Worktree contains changes or ignored files' : 'Worktree contains local changes');
+        if (await headCommit(worktree) !== expectedCommit) {
+          throw new WorkspaceError('Worktree HEAD differs from its recorded commit');
+        }
+        if (dryRun) wouldRemove.push(item);
+        else {
+          await removeWorktree({ repoPath, worktreePath: worktree, allowRemoval: true });
+          removed.push(item);
+        }
+      } catch (error) {
+        preserved.push({ ...item, reason: error.message });
+      }
+    }
+
     for (const candidate of candidates) {
-      const metadata = candidate.metadata_json ?? {};
-      const worktreePath = candidate.worktree_path ?? metadata.worktreePath;
-      const repoPath = candidate.repo_path ?? metadata.repoPath;
+      if (options.run && candidate.run_id !== options.run) continue;
+      const worktree = candidateWorktree(candidate);
+      if (!worktree || !(await exists(worktree))) continue;
+      const item = { candidate: candidate.id, worktree };
       if (candidate.status !== 'INTEGRATED') {
-        if (worktreePath) preserved.push({ candidate: candidate.id, worktree: worktreePath, reason: 'unintegrated' });
+        preserved.push({ ...item, reason: 'unintegrated' });
         continue;
       }
-      if (!worktreePath || !repoPath || !(await exists(worktreePath))) continue;
-      try {
-        await removeWorktree({ repoPath, worktreePath, allowRemoval: true });
-        removed.push({ candidate: candidate.id, worktree: worktreePath });
-      } catch (error) {
-        preserved.push({ candidate: candidate.id, worktree: worktreePath, reason: error.message });
+      const run = runsById.get(candidate.run_id);
+      if (!run || activeCleanupStatuses.has(run.status)) {
+        preserved.push({ ...item, reason: 'run is active or missing' });
+        continue;
       }
+      await cleanupWorktree(item, candidate.repo_path ?? candidate.metadata_json?.repoPath,
+        candidate.result_commit ?? candidate.metadata_json?.resultCommit);
     }
-    const candidateWorktrees = new Set(candidates.map((candidate) => candidate.worktree_path ?? candidate.metadata?.worktreePath).filter(Boolean));
-    for (const run of state.store.listRuns()) {
-      if (['CREATED', 'PREPARING', 'RUNNING', 'INTEGRATING'].includes(run.status)) continue;
-      for (const repository of state.store.listRunRepositories(run.id)) {
-        const path = repository.worktree_path;
-        if (!path || candidateWorktrees.has(path) || !(await exists(path))) continue;
-        if (repository.context) {
-          if (await isDirty(path)) {
-            preserved.push({ run: run.id, worktree: path, reason: 'context-only worktree was modified' });
-            continue;
-          }
-          try {
-            await removeWorktree({ repoPath: repository.path, worktreePath: path, allowRemoval: true });
-            removed.push({ run: run.id, worktree: path, kind: 'context' });
-          } catch (error) {
-            preserved.push({ run: run.id, worktree: path, reason: error.message });
-          }
+
+    for (const run of runs) {
+      if (options.run && run.id !== options.run) continue;
+      const active = activeCleanupStatuses.has(run.status);
+      for (const repository of store.listRunRepositories(run.id)) {
+        const worktree = repository.worktree_path;
+        if (!worktree || candidatePaths.has(worktree) || !(await exists(worktree))) continue;
+        const item = { run: run.id, worktree, kind: repository.context ? 'context' : 'primary' };
+        if (active) {
+          preserved.push({ ...item, reason: 'run is active' });
+        } else if (repository.context) {
+          await cleanupWorktree(item, repository.path, repository.base_commit);
+        } else if (finishedCleanupStatuses.has(run.status) && !run.candidate_id && !candidateRuns.has(run.id)) {
+          await cleanupWorktree(item, repository.path, repository.base_commit, true);
         } else {
-          preserved.push({ run: run.id, worktree: path, reason: 'no integrated Candidate owns this worktree' });
+          preserved.push({ ...item, reason: 'no integrated Candidate owns this worktree' });
         }
       }
-      const workspaceContextPath = join(state.paths.runtimeDir, 'worktrees', run.id, 'workspace-context');
-      if (run.context_paths_json?.includes(workspaceContextPath) && await exists(workspaceContextPath)) {
-        await rm(workspaceContextPath, { recursive: true });
-        removed.push({ run: run.id, worktree: workspaceContextPath, kind: 'workspace-context' });
+      if (active) continue;
+      const worktree = join(paths.runtimeDir, 'worktrees', run.id, 'workspace-context');
+      if (run.context_paths_json?.includes(worktree) && await exists(worktree)) {
+        const item = { run: run.id, worktree, kind: 'workspace-context' };
+        try {
+          if (dryRun) wouldRemove.push(item);
+          else {
+            await rm(worktree, { recursive: true });
+            removed.push(item);
+          }
+        } catch (error) {
+          preserved.push({ ...item, reason: error.message });
+        }
       }
     }
-    output({ orphaned, removed, preserved }, options, context);
-  } finally { closeRuntime(state); }
+    if (options.json) output(result(), options, context);
+    else {
+      const processed = dryRun ? wouldRemove : removed;
+      output(`${dryRun ? 'Would remove' : 'Removed'} ${processed.length} paths. Preserved ${preserved.length} paths.`, options, context);
+      if (dryRun || preserved.length) output([
+        ...processed.map(({ worktree }) => ({ action: dryRun ? 'would remove' : 'removed', worktree, reason: '' })),
+        ...preserved.map(({ worktree, reason }) => ({ action: 'preserved', worktree, reason })),
+      ], options, context);
+    }
+  } finally { store.close(); }
 }
 
 async function commandCompose(positionals, options, context) {
@@ -687,7 +761,7 @@ export async function main(argv = [], suppliedContext: any = {}) {
     case 'status': return commandStatus(options, context);
     case 'inspect': return commandInspect(positionals, options, context);
     case 'integrate': return commandIntegrate(positionals, options, context);
-    case 'cleanup': return commandCleanup(options, context);
+    case 'cleanup': return commandCleanup(positionals, options, context);
     default: throw new WorkspaceError(`Unknown command: ${command}\n\n${HELP}`);
   }
 }
