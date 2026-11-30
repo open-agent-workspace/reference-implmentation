@@ -29,6 +29,8 @@ import {
   discoverWorkspace,
   generateWorkspaceAgentFiles,
   initWorkspace,
+  installWorkspaceSkill,
+  proposeGlobalSkill,
   listRepositories,
   loadAgentProfile,
   materializeMissingRepositories,
@@ -74,6 +76,11 @@ Usage:
   ws dependencies [--repository <name>] [--module <path>] [--direction incoming|outgoing|both] [--kind <kind>] [--json]
   ws validate [--json]
   ws generate [--json]
+  ws skill install <git-checkout> <skill-path> [--ref <git-ref>] [--json]
+  ws skill propose-global <name> --reason <reason> [--json]
+  ws memory add <note> --repo <name> --task <id> [--ref <git-ref>] [--ttl-hours <hours>] [--json]
+  ws memory list --repo <name> --task <id> [--json]
+  ws memory prune [--json]
   ws agent add <name> [--command <argv>] [--concurrency allow|forbid]
   ws run <agent> [objective] [--repo <name>] [--context-repo <name> ... | --no-context-repos]
          [--intent <json>] [--port <ENV_NAME> ...] [--integrate|--no-integrate]
@@ -779,6 +786,73 @@ async function commandCompose(positionals, options, context) {
   output(result, options, context);
 }
 
+async function commandSkill(positionals, options, context) {
+  const workspace = discoverWorkspace(context.cwd);
+  switch (positionals[1]) {
+    case 'install': {
+      rejectUnknown(options, ['ref', 'json']);
+      if (positionals.length > 4) throw new WorkspaceError('Too many arguments for skill install');
+      const source = resolve(context.cwd, requirePositional(positionals, 2, 'Git checkout path'));
+      const skillPath = requirePositional(positionals, 3, 'skill path');
+      output(await installWorkspaceSkill(workspace, source, skillPath, options.ref), options, context);
+      return;
+    }
+    case 'propose-global': {
+      rejectUnknown(options, ['reason', 'json']);
+      if (positionals.length > 3) throw new WorkspaceError('Too many arguments for skill propose-global');
+      const skill = requirePositional(positionals, 2, 'workspace skill name');
+      output(proposeGlobalSkill(workspace, skill, options.reason), options, context);
+      return;
+    }
+    default: throw new WorkspaceError('Expected skill install or skill propose-global');
+  }
+}
+
+async function commandMemory(positionals, options, context) {
+  const action = positionals[1];
+  const workspace = discoverWorkspace(context.cwd);
+  if (action === 'prune') {
+    rejectUnknown(options, ['json']);
+    if (positionals.length > 2) throw new WorkspaceError('Too many arguments for memory prune');
+    const store = openStore(workspace);
+    try { output({ removed: store.pruneMemoryNotes() }, options, context); }
+    finally { store.close(); }
+    return;
+  }
+  if (action !== 'add' && action !== 'list') throw new WorkspaceError('Expected memory add, list, or prune');
+  rejectUnknown(options, action === 'add' ? ['repo', 'task', 'ref', 'ttl-hours', 'json'] : ['repo', 'task', 'json']);
+  if (!options.repo || !options.task?.trim()) throw new WorkspaceError('--repo and --task are required');
+  const repository = workspace.repositories.find((entry) => entry.name === options.repo);
+  if (!repository) throw new WorkspaceError(`Repository not found: ${options.repo}`);
+  const task = options.task.trim();
+  if (action === 'list') {
+    if (positionals.length > 2) throw new WorkspaceError('Too many arguments for memory list');
+    const store = openStore(workspace);
+    try { output(store.listMemoryNotes(repository.name, task), options, context); }
+    finally { store.close(); }
+    return;
+  }
+
+  if (positionals.length > 3) throw new WorkspaceError('Pass the note as one quoted argument');
+  const note = requirePositional(positionals, 2, 'note');
+  if (!repository.path) throw new WorkspaceError(`Repository is unavailable: ${repository.name}`);
+  const cwd = await repositoryRoot(repository.path);
+  if (cwd !== repository.path) throw new WorkspaceError(`Repository path is not a Git checkout: ${repository.name}`);
+  const { stdout } = await runGit(['rev-parse', '--verify', '--end-of-options', `${options.ref ?? 'HEAD'}^{commit}`], { cwd });
+  const store = openStore(workspace);
+  try {
+    output(store.addMemoryNote({
+      repository: repository.name,
+      task,
+      revision: stdout.trim(),
+      note,
+      ttlHours: Number(options['ttl-hours'] ?? 24),
+    }), options, context);
+  } finally {
+    store.close();
+  }
+}
+
 export async function main(argv = [], suppliedContext: any = {}) {
   const context = {
     cwd: suppliedContext.cwd ?? process.cwd(),
@@ -804,6 +878,8 @@ export async function main(argv = [], suppliedContext: any = {}) {
     case 'deps': return commandDependencies(positionals, options, context);
     case 'validate': return commandValidate(positionals, options, context);
     case 'generate': return commandGenerate(positionals, options, context);
+    case 'skill': return commandSkill(positionals, options, context);
+    case 'memory': return commandMemory(positionals, options, context);
     case 'agent': return commandAgent(positionals, options, context);
     case 'run': return commandRun(positionals, options, context);
     case 'runs': return commandRuns(options, context);

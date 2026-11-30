@@ -12,6 +12,7 @@ export const GENERATED_AGENTS_END = '<!-- END WS MANAGED WORKSPACE GUIDANCE -->'
 
 const NAVIGATION_SKILL = 'workspace-navigation';
 const RUNS_SKILL = 'workspace-runs';
+export const GENERATED_SKILL_NAMES = [NAVIGATION_SKILL, RUNS_SKILL];
 
 function repositoryRows(workspace) {
   const repositories = Array.isArray(workspace?.config?.repositories)

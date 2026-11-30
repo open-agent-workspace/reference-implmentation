@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as net from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 import { main } from '../src/cli.js';
 
 const exec = promisify(execFile);
@@ -224,4 +225,94 @@ test('bare Runs use one worktree, explicit context is retained through review, a
   assert.equal(failure.status, 'FAILED');
   assert.equal(failedRecord.candidates.length, 0);
   assert.equal(await exists(failedRecord.repositories.find((item) => item.context).worktree_path), true);
+});
+
+test('installs a pinned workspace skill, resolves it in composition, and snapshots it for global review', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ws-skill-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const member = join(root, 'member');
+  const coordinator = join(root, 'coordinator');
+  const source = join(root, 'source');
+  await Promise.all([mkdir(source), mkdir(member), mkdir(coordinator)]);
+  await git(source, ['init', '-q']);
+  const packagePath = join(source, 'skills', 'review');
+  await mkdir(join(packagePath, 'assets'), { recursive: true });
+  const descriptor = '---\nname: review\ndescription: Review a change\n---\n\nUse the committed checklist.\n';
+  const binary = Buffer.from([0, 0x80, 0xff]);
+  await writeFile(join(packagePath, 'SKILL.md'), descriptor);
+  await writeFile(join(packagePath, 'assets', 'sample.bin'), binary);
+  await git(source, ['add', '.']);
+  await git(source, ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost', 'commit', '-qm', 'skill']);
+  const revision = (await git(source, ['rev-parse', 'HEAD'])).stdout.trim();
+  await writeFile(join(packagePath, 'SKILL.md'), 'Working-tree edit');
+
+  await runWs(root, ['init', member]);
+  await runWs(member, ['repo', 'add', '.', '--name', 'target']);
+  const install = JSON.parse((await runWs(member, [
+    'skill', 'install', source, 'skills/review', '--ref', revision, '--json',
+  ])).stdout);
+  assert.equal(install.source.commit, revision);
+  assert.equal(install.source.path, 'skills/review');
+  assert.equal(await readFile(join(install.path, 'SKILL.md'), 'utf8'), descriptor);
+  assert.deepEqual(await readFile(join(install.path, 'assets', 'sample.bin')), binary);
+  await assert.rejects(() => runWs(member, ['skill', 'install', source, 'skills/review']), /Destination already exists/);
+
+  await runWs(root, ['init', coordinator]);
+  await runWs(coordinator, ['compose', 'create', 'work']);
+  await runWs(coordinator, ['compose', 'add', 'member', member]);
+  const context = JSON.parse((await runWs(coordinator, [
+    'compose', 'context', '--member', 'member', '--repo', 'target',
+    '--allow-read', 'skills', '--skill', 'review', '--json',
+  ])).stdout);
+  assert.equal(context.sources.find((entry) => entry.kind === 'skill')?.content, descriptor);
+
+  const proposal = JSON.parse((await runWs(member, [
+    'skill', 'propose-global', 'review', '--reason', 'Used across repositories', '--json',
+  ])).stdout);
+  assert.equal(proposal.status, 'proposed');
+  assert.equal(proposal.target, 'global');
+  assert.equal(proposal.installed_from.commit, revision);
+  assert.match(proposal.source_sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(await readFile(join(proposal.path, 'review', 'assets', 'sample.bin')), binary);
+  assert.equal(await readFile(join(proposal.path, 'review', 'SKILL.md'), 'utf8'), descriptor);
+
+  await symlink('SKILL.md', join(packagePath, 'alias.md'));
+  await git(source, ['add', '.']);
+  await git(source, ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost', 'commit', '-qm', 'symlink']);
+  await assert.rejects(() => runWs(member, ['skill', 'install', source, 'skills/review']), /Unsupported Git entry/);
+  assert.equal(await readFile(join(install.path, 'SKILL.md'), 'utf8'), descriptor);
+});
+
+test('retains memory between sessions, scopes it by repository and task, and prunes expired notes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ws-memory-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await runWs(root, ['init']);
+  await git(root, ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost', 'commit', '--allow-empty', '-qm', 'fixture']);
+  await runWs(root, ['repo', 'add', '.', '--name', 'target']);
+  await mkdir(join(root, 'other'));
+  await git(join(root, 'other'), ['init', '-q']);
+  await runWs(root, ['repo', 'add', 'other', '--name', 'other']);
+
+  const options = ['--repo', 'target', '--task', 'contract-test', '--json'];
+  const note = JSON.parse((await runWs(root, [
+    'memory', 'add', 'Try the fixture with the service running.', '--ttl-hours', '1', ...options,
+  ])).stdout);
+  assert.equal(note.revision, (await git(root, ['rev-parse', 'HEAD'])).stdout.trim());
+  assert.equal(Date.parse(note.expires_at) - Date.parse(note.created_at), 3_600_000);
+
+  const cli = new URL('../../bin/ws.js', import.meta.url);
+  const list = async (args: string[]) => JSON.parse((await exec(process.execPath, [cli.pathname, 'memory', 'list', ...args], { cwd: root })).stdout);
+  assert.deepEqual(await list(options), [note]);
+  assert.deepEqual(await list(['--repo', 'target', '--task', 'other-task', '--json']), []);
+  assert.deepEqual(await list(['--repo', 'other', '--task', 'contract-test', '--json']), []);
+  await assert.rejects(() => runWs(root, ['memory', 'add', 'Invalid TTL', '--ttl-hours', '0', ...options]), /Memory TTL/);
+
+  const db = new DatabaseSync(join(root, '.workspace', 'runtime', 'workspace.db'));
+  try {
+    db.prepare('UPDATE memory_notes SET expires_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', note.id);
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(await list(options), []);
+  assert.deepEqual(JSON.parse((await runWs(root, ['memory', 'prune', '--json'])).stdout), { removed: 1 });
 });

@@ -80,6 +80,40 @@ boundaries, `ws` workflow, and the distinction between the interactive driver
 and bounded Runs. Review and commit generated guidance along with the control
 repository’s manifest.
 
+## Workspace skills and session memory
+
+Install from a Git checkout using a repository-relative skill directory.
+Pass a commit or tag to pin the source. The command defaults to the checkout's
+`HEAD` and records the resolved commit in the installed package.
+
+```bash
+ws skill install ../shared-skills skills/review --ref v1.0
+ws skill propose-global review --reason "The checklist also worked in the API and web repositories"
+```
+
+Review and commit the installed package under `.agents/skills/`. Workspace
+sessions can discover it there. Composed Runs can select it through the
+existing skill read grant and explicit selection. A global proposal bundles a
+snapshot and its provenance under `.workspace/proposals/skills/`. Review the
+bundled instructions and scripts for workspace-specific paths and assumptions
+before installing the skill in your agent's global directory.
+
+Use a shared task ID in the repository's handoff to exchange short notes
+between sessions on the same workspace checkout.
+
+```bash
+ws memory add "Try the fixture with the API running." --repo api --task contract-test
+ws memory list --repo api --task contract-test
+ws memory prune
+```
+
+Notes record a Git revision. They default to the registered checkout's
+`HEAD`, or pass `--ref` to record the commit used by a particular Run. Notes
+are stored in the local SQLite database. They expire after 24 hours by
+default, and `--ttl-hours` accepts 1 through 168 hours. Expired notes are
+hidden from listings and `ws memory prune` removes their records. Record
+lasting decisions and evidence in the handoff.
+
 ## Monorepo layout
 
 The implementation is a pnpm monorepo with explicit package boundaries:

@@ -134,6 +134,17 @@ const MIGRATIONS = [
     token TEXT NOT NULL,
     pid INTEGER NOT NULL
   );`,
+  `CREATE TABLE IF NOT EXISTS memory_notes (
+    id TEXT PRIMARY KEY,
+    repository TEXT NOT NULL,
+    task TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS memory_notes_scope_idx ON memory_notes(repository, task, expires_at);
+  CREATE INDEX IF NOT EXISTS memory_notes_expiry_idx ON memory_notes(expires_at);`,
 ];
 
 export class OperationalStore {
@@ -154,15 +165,15 @@ export class OperationalStore {
     );`);
     for (let index = 0; index < MIGRATIONS.length; index += 1) {
       const version = index + 1;
-      const applied = this.db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(version);
-      if (applied) continue;
-      this.db.exec('BEGIN');
+      const applied = this.db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?');
+      if (applied.get(version)) continue;
       try {
-        this.db.exec(MIGRATIONS[index]);
-        this.db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(version, NOW());
-        this.db.exec('COMMIT');
+        this.transaction(() => {
+          if (applied.get(version)) return;
+          this.db.exec(MIGRATIONS[index]);
+          this.db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(version, NOW());
+        });
       } catch (error) {
-        this.db.exec('ROLLBACK');
         throw new WorkspaceError(`Database migration ${version} failed`, { cause: error });
       }
     }
@@ -179,6 +190,37 @@ export class OperationalStore {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  addMemoryNote(input: { repository: string; task: string; revision: string; note: string; ttlHours: number }) {
+    invariant(input.task?.trim() && input.note?.trim(), 'A task and note are required');
+    invariant(Number.isInteger(input.ttlHours) && input.ttlHours >= 1 && input.ttlHours <= 168,
+      'Memory TTL must be a whole number of hours from 1 to 168');
+    const now = Date.now();
+    const note = {
+      id: randomUUID(),
+      repository: input.repository,
+      task: input.task.trim(),
+      revision: input.revision,
+      note: input.note.trim(),
+      created_at: new Date(now).toISOString(),
+      expires_at: new Date(now + input.ttlHours * 3600_000).toISOString(),
+    };
+    this.db.prepare(`INSERT INTO memory_notes
+      (id, repository, task, revision, note, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(note.id, note.repository, note.task, note.revision, note.note, note.created_at, note.expires_at);
+    return note;
+  }
+
+  listMemoryNotes(repository: string, task: string) {
+    return this.db.prepare(`SELECT * FROM memory_notes
+      WHERE repository = ? AND task = ? AND expires_at > ?
+      ORDER BY created_at DESC, id`).all(repository, task, NOW());
+  }
+
+  pruneMemoryNotes() {
+    return Number(this.db.prepare('DELETE FROM memory_notes WHERE expires_at <= ?').run(NOW()).changes);
   }
 
   createRun(input: any = {}) {
