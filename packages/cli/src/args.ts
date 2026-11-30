@@ -6,6 +6,7 @@ const booleanOptions = new Set([
   'version',
   'integrate',
   'no-integrate',
+  'no-context-repos',
   'reconcile',
   'dry-run',
   'allow-write',

@@ -9,6 +9,7 @@ import {
   isDirty,
   runGit,
   snapshotRepository,
+  worktreeStatus,
 } from '../git.js';
 import { WorkspaceError } from '../errors.js';
 
@@ -51,16 +52,19 @@ export async function createWorktree({
   baseCommit,
   branchName,
   allowDirtyCanonical = false,
+  includeSnapshot = true,
 } : any = {}) {
   const root = await assertGitRepository(repoPath);
-  const snapshot = await snapshotRepository(root);
-  if (snapshot.dirty && !allowDirtyCanonical) {
-    throw new WorkspaceError(`Canonical checkout is dirty: ${root}`);
+  if (!allowDirtyCanonical) {
+    const { stdout } = await runGit(['status', '--porcelain=v1', '--untracked-files=all'], { cwd: root });
+    if (stdout) {
+      throw new WorkspaceError(`Canonical checkout is dirty: ${root}`);
+    }
   }
 
   const id = safeRunId(runId);
   const branch = safeRef(branchName ?? `run/${id}`, 'branchName');
-  const base = safeRef(baseRef ?? baseCommit ?? snapshot.branch ?? snapshot.head, 'baseRef');
+  const base = safeRef(baseRef ?? baseCommit ?? await currentBranch(root) ?? await headCommit(root), 'baseRef');
   const targetPath = worktreePath ?? requestedPath;
   const target = targetPath
     ? asPath(targetPath, 'worktreePath')
@@ -76,16 +80,16 @@ export async function createWorktree({
   await mkdir(path.dirname(target), { recursive: true });
 
   await runGit(['worktree', 'add', '-b', branch, target, base], { cwd: root });
-  const created = await snapshotRepository(target);
+  const created = includeSnapshot ? await snapshotRepository(target) : null;
   return {
     repoPath: root,
     canonicalPath: root,
     worktreePath: target,
     branch,
     baseRef: base,
-    baseCommit: created.head,
+    baseCommit: created?.head ?? baseCommit ?? await headCommit(target),
     runId,
-    snapshot: created,
+    ...(created ? { snapshot: created } : {}),
   };
 }
 
@@ -188,12 +192,24 @@ export class GitWorktreeExecutionProvider {
     return createContextWorktree(options);
   }
 
+  async contextChanged({ worktreePath, baseCommit }) {
+    const status = await worktreeStatus(worktreePath);
+    return status.dirty || status.head !== baseCommit || !status.detached;
+  }
+
   async finalizeCandidate(options) {
     return finalizeCandidate(options);
   }
 
   async removeWorktree(options) {
     return removeWorktree(options);
+  }
+
+  async revision(repoPath) {
+    const { stdout } = await runGit(['rev-parse', '--show-toplevel', '--verify', 'HEAD'], { cwd: repoPath });
+    const [root, commit] = stdout.trimEnd().split('\n');
+    if (root !== repoPath || !commit) throw new WorkspaceError(`Registered checkout is not a Git repository root: ${repoPath}`);
+    return { commit, branch: await currentBranch(root) };
   }
 
   async snapshot(options) {

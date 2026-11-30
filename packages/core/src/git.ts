@@ -122,7 +122,10 @@ export const getRemoteUrl = remoteUrl;
 export const originUrl = remoteUrl;
 
 export async function currentBranch(repoPath) {
-  const root = await assertGitRepository(repoPath);
+  return branchAtRoot(await assertGitRepository(repoPath));
+}
+
+async function branchAtRoot(root) {
   try {
     const { stdout } = await runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd: root });
     return stdout.trim() || null;
@@ -136,7 +139,10 @@ export async function currentBranch(repoPath) {
 export const getCurrentBranch = currentBranch;
 
 export async function headCommit(repoPath) {
-  const root = await assertGitRepository(repoPath);
+  return headAtRoot(await assertGitRepository(repoPath));
+}
+
+async function headAtRoot(root) {
   const { stdout } = await runGit(['rev-parse', '--verify', 'HEAD'], { cwd: root });
   return stdout.trim();
 }
@@ -144,7 +150,10 @@ export async function headCommit(repoPath) {
 export const currentHead = headCommit;
 
 export async function statusPorcelain(repoPath) {
-  const root = await assertGitRepository(repoPath);
+  return statusAtRoot(await assertGitRepository(repoPath));
+}
+
+async function statusAtRoot(root) {
   const { stdout } = await runGit(['status', '--porcelain=v1', '--untracked-files=all'], { cwd: root });
   return stdout;
 }
@@ -153,12 +162,39 @@ export async function isDirty(repoPath) {
   return (await statusPorcelain(repoPath)).length > 0;
 }
 
+/** Inspect a registered worktree's HEAD and local files in one Git command. */
+export async function worktreeStatus(worktreePath, { includeIgnored = false } = {}) {
+  const { stdout } = await runGit([
+    'status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none',
+    ...(includeIgnored ? ['--ignored=matching'] : []),
+  ], { cwd: worktreePath, env: { GIT_OPTIONAL_LOCKS: '0' } });
+  const rows = stdout.split('\n').filter(Boolean);
+  const head = rows.find((row) => row.startsWith('# branch.oid '))?.slice('# branch.oid '.length);
+  return {
+    head,
+    detached: rows.includes('# branch.head (detached)'),
+    dirty: rows.some((row) => !row.startsWith('# ')),
+  };
+}
+
+export function isPromotedKnowledgeChange(statusLine) {
+  // A quoted path can contain spaces. Renames may cross the knowledge
+  // boundary, so check both paths before allowing an integration.
+  const paths = statusLine.slice(3).split(' -> ');
+  return paths.every((value) => {
+    const path = value.replace(/^"|"$/g, '');
+    return path.startsWith('.workspace/history/compositions/')
+      || path.startsWith('.workspace/history/runs/')
+      || path.startsWith('.workspace/proposals/');
+  });
+}
+
 export async function snapshotRepository(repoPath) {
   const root = await assertGitRepository(repoPath);
   const [branch, head, status] = await Promise.all([
-    currentBranch(root),
-    headCommit(root),
-    statusPorcelain(root),
+    branchAtRoot(root),
+    headAtRoot(root),
+    statusAtRoot(root),
   ]);
   return {
     path: root,

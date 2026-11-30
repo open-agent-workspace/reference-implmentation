@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, readlink, rename, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { stringify as stringifyYaml } from 'yaml';
 
@@ -28,6 +28,32 @@ function portableSnapshot(snapshot, root) {
     }));
   }
   return result;
+}
+
+/** Fingerprint a copied Run context, including empty directories and links. */
+export async function hashContextDirectory(directory) {
+  const hash = createHash('sha256');
+  async function walk(current, prefix = '') {
+    const entries = await readdir(current, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      const relativePath = prefix + entry.name;
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) {
+        hash.update(JSON.stringify(['directory', relativePath]));
+        await walk(path, relativePath + '/');
+      } else if (entry.isFile()) {
+        const contents = await readFile(path);
+        hash.update(JSON.stringify(['file', relativePath, contents.length]));
+        hash.update(contents);
+      } else if (entry.isSymbolicLink()) {
+        hash.update(JSON.stringify(['link', relativePath, await readlink(path)]));
+      } else {
+        throw new WorkspaceError(`Unsupported workspace context entry: ${path}`);
+      }
+    }
+  }
+  await walk(directory);
+  return hash.digest('hex');
 }
 
 /** Git-friendly durable summaries and reviewable knowledge proposals. */

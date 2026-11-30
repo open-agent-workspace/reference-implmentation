@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -93,7 +93,12 @@ await writeFile('agent-output.txt', (process.env.WS_PROMPT ?? 'missing prompt') 
   const status = JSON.parse((await runWs(repo, ['status', '--json'])).stdout);
   assert.equal(status.pending_candidates[0].id, runResult.candidate);
 
+  // Keep this worktree after integration so the explicit cleanup checks can
+  // exercise an integrated historical worktree.
+  await git(repo, ['worktree', 'lock', worktree]);
   const integrated = JSON.parse((await runWs(repo, ['integrate', runResult.candidate, '--json'])).stdout);
+  assert.equal(await exists(worktree), true, 'automatic cleanup honors worktree locks');
+  await git(repo, ['worktree', 'unlock', worktree]);
   assert.equal(integrated.status, 'INTEGRATED');
   assert.notEqual((await git(repo, ['rev-parse', 'HEAD'])).stdout.trim(), before);
   assert.equal(await exists(join(repo, 'agent-output.txt')), true, 'integration should promote candidate changes');
@@ -144,4 +149,79 @@ await writeFile('agent-output.txt', (process.env.WS_PROMPT ?? 'missing prompt') 
   const failedCleanup = JSON.parse((await runWs(repo, ['cleanup', '--run', failed.run, '--json'])).stdout);
   assert.ok(failedCleanup.removed.some((item) => item.worktree === failedWorktree));
   assert.equal(await exists(failedWorktree), false);
+});
+
+test('bare Runs use one worktree, explicit context is retained through review, and integration reclaims clean snapshots', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ws-run-scope-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await runWs(root, ['init']);
+  await git(root, ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost',
+    'commit', '--allow-empty', '-qm', 'control checkout']);
+  for (const name of ['app', 'peer', 'offline']) {
+    const path = join(root, 'repos', name);
+    await mkdir(path, { recursive: true });
+    await git(path, ['init', '-qb', 'main']);
+    await git(path, ['config', 'user.name', 'CLI Test']);
+    await git(path, ['config', 'user.email', 'cli-test@localhost']);
+    await writeFile(join(path, 'contract.txt'), name);
+    await writeFile(join(path, '.gitignore'), 'generated.txt\n');
+    await git(path, ['add', '.']);
+    await git(path, ['commit', '-qm', 'fixture']);
+    await runWs(root, ['repo', 'add', path, '--name', name]);
+  }
+  // Leave an empty directory inside the Git control checkout. Git must not
+  // accidentally resolve the ancestor rather than the unavailable checkout.
+  await rename(join(root, 'repos', 'offline'), join(root, 'offline-fixture'));
+  await mkdir(join(root, 'repos', 'offline'));
+  await runWs(root, ['agent', 'add', 'fixture', '--command', 'node -e ""']);
+  await runWs(root, ['agent', 'add', 'generated', '--command', "node -e \"require('fs').writeFileSync('generated.txt','local output')\""]);
+  const run = async (...args) => JSON.parse((await runWs(root, ['run', ...args, '--json'])).stdout);
+  const inspect = async (id) => JSON.parse((await runWs(root, ['inspect', id, '--json'])).stdout);
+  await assert.rejects(() => run('fixture', 'explicitly offline', '--context-repo', 'offline'), /[Rr]epository|rev-parse/);
+
+  const bare = await run('fixture', 'without context selection');
+  const bareRecord = await inspect(bare.run);
+  assert.equal(bare.status, 'COMPLETED');
+  assert.deepEqual(bareRecord.repositories.map((item) => item.name ?? item.repo_name), ['app']);
+  assert.equal(await exists(bareRecord.candidates[0].worktree_path), false);
+  assert.equal(await exists(join(root, '.workspace', 'runtime', 'worktrees', bare.run)), false);
+  assert.equal(await exists(join(root, '.workspace', 'history', 'runs', bare.run + '.yaml')), true);
+
+  const profilePath = join(root, '.workspace', 'agents', 'fixture.yaml');
+  await writeFile(profilePath, await readFile(profilePath, 'utf8') + 'context_scope: { repositories: all }\n');
+  await assert.rejects(() => run('fixture', 'conflicting selects', '--no-context-repos', '--context-repo', 'peer'), /mutually exclusive/);
+  const overridden = await run('fixture', 'narrow legacy profile', '--no-context-repos');
+  assert.deepEqual((await inspect(overridden.run)).run.snapshot.repos.map((item) => item.name), ['app']);
+
+  const scoped = await run('fixture', 'with selected context', '--context-repo', 'peer', '--no-integrate');
+  const pendingRecord = await inspect(scoped.run);
+  const peer = pendingRecord.repositories.find((item) => item.context);
+  assert.equal(scoped.status, 'CANDIDATE');
+  assert.deepEqual(pendingRecord.run.snapshot.repos.map((item) => item.name), ['app', 'peer']);
+  assert.equal(await readFile(join(peer.worktree_path, 'contract.txt'), 'utf8'), 'peer');
+  assert.equal(await exists(pendingRecord.candidates[0].worktree_path), true);
+  await runWs(root, ['integrate', scoped.candidate]);
+  assert.equal(await exists(peer.worktree_path), false);
+  assert.equal(await exists(pendingRecord.candidates[0].worktree_path), false);
+
+  const kept = await run('generated', 'with ignored output');
+  const keptRecord = await inspect(kept.run);
+  assert.equal(kept.status, 'COMPLETED');
+  assert.equal(await readFile(join(keptRecord.candidates[0].worktree_path, 'generated.txt'), 'utf8'), 'local output');
+  assert.ok(keptRecord.events.some((event) => event.type === 'cleanup.preserved'));
+  const editsContext = join(root, 'edits-context.mjs');
+  await writeFile(editsContext, `
+    import { execFileSync } from 'node:child_process';
+    import { delimiter } from 'node:path';
+    const path = process.env.WS_CONTEXT_PATHS.split(delimiter).at(-1);
+    execFileSync('git', ['-c', 'user.name=CLI Test', '-c', 'user.email=cli-test@localhost',
+      'commit', '--allow-empty', '-qm', 'unauthorized context commit'], { cwd: path });
+  `);
+  await runWs(root, ['agent', 'add', 'edits-context', '--command', `node "${editsContext}"`]);
+  await assert.rejects(() => run('edits-context', 'commits in context', '--context-repo', 'peer'), /modified context-only/);
+  const failure = JSON.parse((await runWs(root, ['runs', '--limit', '1', '--json'])).stdout)[0];
+  const failedRecord = await inspect(failure.run);
+  assert.equal(failure.status, 'FAILED');
+  assert.equal(failedRecord.candidates.length, 0);
+  assert.equal(await exists(failedRecord.repositories.find((item) => item.context).worktree_path), true);
 });

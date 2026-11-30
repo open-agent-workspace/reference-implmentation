@@ -541,7 +541,7 @@ export function createAgentProfile(workspaceOrRoot, name, options: any = {}) {
     ...(commandArgv(options.command) ? { command: commandArgv(options.command) } : { command: defaultAgentCommand(profile) }),
     instructions: options.instructions ?? '',
     skills: options.skills ?? [],
-    context_scope: options.context_scope ?? { repositories: 'all' },
+    ...(options.context_scope ? { context_scope: options.context_scope } : {}),
     mutation_scope: options.mutation_scope ?? { repositories: 'primary' },
     resource_policy: options.resource_policy ?? {},
     integration_policy: options.integration_policy ?? {},

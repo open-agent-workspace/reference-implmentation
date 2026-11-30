@@ -68,7 +68,7 @@ test('agent profile is a non-shell command argv with runtime policy fields', () 
     });
     assert.deepEqual(loadAgentProfile(root, 'coder'), {
       name: 'coder', provider: 'command', command: ['node', './agent.mjs', 'hello world'],
-      instructions: '', skills: [], context_scope: { repositories: 'all' },
+      instructions: '', skills: [],
       mutation_scope: { repositories: 'primary' }, resource_policy: {}, integration_policy: {},
       concurrency: 'forbid', validation: ['npm test'], ports: ['PORT'],
     });

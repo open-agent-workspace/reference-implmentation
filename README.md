@@ -90,12 +90,30 @@ packages/
 └── cli/   # argument parsing, output, command dispatch, and ws binary
 ```
 
-Preview cleanup with `ws cleanup --dry-run`. Use `--run <id>` to scope the
-preview or cleanup to one run. Cleanup preserves unresolved candidates, active
-runs, dirty or locked worktrees, and worktrees whose HEAD differs from the
-recorded commit. A finished run without a candidate keeps its primary worktree
-if it contains ignored files. Git can remove ignored files inside eligible
-integrated or context worktrees, so review those paths before applying cleanup.
+A Run checks out its mutation target and any explicitly selected context
+repositories. Use repeatable `--context-repo` options to select specific
+peers. Existing profiles can still set `context_scope.repositories` to a list,
+`all`, or `none`. Pass `--no-context-repos` to skip repository context even
+when a profile defaults to it. Shared workspace context is available separately.
+
+After successful integration and history recording, the CLI removes clean
+worktrees at their recorded commits and the unchanged shared context snapshot.
+Pending Candidates and failed Runs retain their worktrees for review or
+recovery. Automatic cleanup preserves ignored files, so a build that writes
+inside a worktree can leave it behind. Use `ws cleanup --dry-run [--run <id>]`
+to review older or preserved artifacts. Explicit cleanup can remove ignored
+outputs from eligible integrated or context worktrees, so review those paths
+before applying it. Cleanup preserves locks, local changes, and unexpected
+commits. Run records, Candidate commits, and logs remain available.
+
+To measure setup latency, Git worktree creation, and retained disk use with a
+deterministic command agent in temporary repositories:
+
+```bash
+python3 scripts/benchmark-worktrees.py packages/cli/bin/ws.js
+```
+
+Pass a second built CLI path to compare revisions.
 
 Use `pnpm check` for the TypeScript 7 build and all unit/integration tests, or
 `pnpm test:coverage` to include Node's source coverage report. The executable
@@ -119,7 +137,7 @@ ports.
   ws validate [--json]
   ws generate
   ws agent add <name> [--command <command>] [--concurrency allow|forbid]
-ws run <agent> [objective] [--repo <name>] [--context-repo <name> ...]
+ws run <agent> [objective] [--repo <name>] [--context-repo <name> ... | --no-context-repos]
        [--intent <json>] [--port <ENV_NAME> ...] [--integrate|--no-integrate]
 ws runs [--limit <n>]
 ws status [--reconcile]
@@ -266,7 +284,7 @@ be supplied explicitly with `--command`.
 ## Safety defaults
 
 - A run records repository revisions before invoking an agent.
-- Only the primary mutation repository receives a writable worktree.
+- Only the primary worktree can produce a Candidate. Selected context worktrees are detached and checked for changes.
 - Canonical checkouts with uncommitted changes are never integrated into.
 - Integration is serialized and remains separate from execution.
 - Failed integration preserves the candidate branch and worktree.

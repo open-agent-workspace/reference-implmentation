@@ -3,6 +3,7 @@ import {
   currentBranch,
   headCommit,
   isDirty,
+  isPromotedKnowledgeChange,
   runGit,
   statusPorcelain,
 } from '../git.js';
@@ -68,10 +69,7 @@ function candidateValue(candidate, key, fallback = undefined) {
 
 async function hasUnsafeCanonicalChanges(repoPath) {
   const rows = (await statusPorcelain(repoPath)).split('\n').filter(Boolean);
-  return rows.some((line) => {
-    const path = line.slice(3).replace(/^"|"$/g, '');
-    return !path.startsWith('.workspace/history/compositions/') && !path.startsWith('.workspace/history/runs/') && !path.startsWith('.workspace/proposals/');
-  });
+  return rows.some((line) => !isPromotedKnowledgeChange(line));
 }
 
 /**

@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { cp, mkdir, readdir, readFile, stat } from 'node:fs/promises';
+import { cp, mkdir, stat } from 'node:fs/promises';
 import { join, resolve, basename } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { RUN_STATUSES } from './constants.js';
 import { WorkspaceError, invariant } from './errors.js';
 import { isAlive } from './providers/process.js';
-import { currentBranch } from './git.js';
+import { currentBranch, isPromotedKnowledgeChange } from './git.js';
+import { hashContextDirectory } from './providers/knowledge-files.js';
 import { renderCompositionContext, verifyCompositionContext } from './composition-context.js';
 
 const execFileAsync: any = promisify(execFile);
@@ -51,23 +52,21 @@ async function gitExec(args, cwd) {
   return stdout.trim();
 }
 
-async function hashDirectory(directory) {
-  const hash = createHash('sha256');
-  async function walk(current, prefix = '') {
-    let entries;
-    try { entries = await readdir(current, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const relative = join(prefix, entry.name);
-      const path = join(current, entry.name);
-      if (entry.isDirectory()) await walk(path, relative);
-      else if (entry.isFile()) {
-        hash.update(relative);
-        hash.update(await readFile(path));
-      }
+/**
+ * Bound concurrent Git commands across selected repositories. Wait for every
+ * operation already started so a failed preparation can record its worktrees.
+ */
+export async function mapRunRepositories<T, R>(repositories: T[], operation: (item: T) => Promise<R>) {
+  const results: R[] = [];
+  const parallelism = 4;
+  for (let start = 0; start < repositories.length; start += parallelism) {
+    const batch = await Promise.allSettled(repositories.slice(start, start + parallelism).map(operation));
+    for (const result of batch) {
+      if (result.status === 'rejected') throw result.reason;
+      results.push(result.value);
     }
   }
-  await walk(directory);
-  return hash.digest('hex');
+  return results;
 }
 
 /**
@@ -151,42 +150,28 @@ export class RunOrchestrator {
   async #dirty(path) {
     try {
       const status = await gitExec(['status', '--porcelain', '--untracked-files=all'], path);
-      return status.split('\n').filter(Boolean).some((line) => !this.#isPromotedKnowledgePath(line));
+      return status.split('\n').filter(Boolean).some((line) => !isPromotedKnowledgeChange(line));
     } catch {
       const explicit = await invoke(this.git, ['isDirty', 'dirty'], path);
       return explicit === undefined ? false : Boolean(explicit);
     }
   }
 
-  async #workspaceOnlyDirty(path) {
-    try {
-      const status = await gitExec(['status', '--porcelain', '--untracked-files=all'], path);
-      const rows = status.split('\n').filter(Boolean);
-      return rows.length > 0 && rows.every((line) => this.#isPromotedKnowledgePath(line));
-    } catch {
-      return false;
-    }
-  }
-
-  #isPromotedKnowledgePath(statusLine) {
-    const path = statusLine.slice(3).replace(/^"|"$/g, '');
-    return path.startsWith('.workspace/history/compositions/') || path.startsWith('.workspace/history/runs/') || path.startsWith('.workspace/proposals/');
-  }
-
   async #snapshot(repos, selectedContext?) {
-    const snapshot = [];
-    for (const repo of repos) {
+    const snapshot = await mapRunRepositories(repos, async (repo: any) => {
+      invariant(typeof repo.path === 'string', `Repository has no local checkout: ${repoName(repo)}`);
       const path = resolve(this.workspace?.root ?? process.cwd(), repo.path);
-      const [commit, branch] = await Promise.all([this.#head(path), this.#branch(path)]);
-      snapshot.push({ name: repoName(repo), path, commit, branch, role: repo.role, context: repo.context !== false });
-    }
-    const contextDir = this.workspace?.workspaceDir ? join(this.workspace.workspaceDir, 'context') : null;
-    const contextHash = selectedContext ? selectedContext.sha256 : contextDir ? await hashDirectory(contextDir) : null;
+      const revision = await this.git?.revision?.(path);
+      const [commit, branch] = revision ? [revision.commit, revision.branch]
+        : await Promise.all([this.#head(path), this.#branch(path)]);
+      return { name: repoName(repo), path, commit, branch, role: repo.role, context: repo.context !== false };
+    });
+
     return {
       at: this.now(),
       context: {
         revision: this.workspace?.config?.context?.revision ?? null,
-        sha256: contextHash,
+        sha256: selectedContext?.sha256 ?? null,
       },
       repos: snapshot,
     };
@@ -203,16 +188,18 @@ export class RunOrchestrator {
     return target;
   }
 
-  async #worktree({ run, repo, baseCommit, allowDirtyCanonical = false }) {
-    const worktreePath = join(this.runtimeDir, 'worktrees', run.id, repoName(repo));
+  async #worktree({ run, repo, baseCommit }) {
+    const worktreePath = join(this.runtimeDir, 'worktrees', run.id, `primary-${repoName(repo)}`);
     await mkdir(join(this.runtimeDir, 'worktrees', run.id), { recursive: true });
     const branch = `ws/run/${run.id}`;
+    const repoPath = resolve(this.workspace?.root ?? process.cwd(), repo.path);
+    if (await this.#dirty(repoPath)) throw new WorkspaceError(`Primary repository ${repoName(repo)} has uncommitted changes`);
     const result = await invoke(this.git, ['createWorktree', 'addWorktree'], {
-      repoPath: resolve(this.workspace?.root ?? process.cwd(), repo.path), path: worktreePath, worktreePath,
-      branch, branchName: branch, baseCommit, baseRef: baseCommit, runId: run.id, allowDirtyCanonical,
+      repoPath, path: worktreePath, worktreePath,
+      branch, branchName: branch, baseCommit, baseRef: baseCommit, runId: run.id, allowDirtyCanonical: true, includeSnapshot: false,
     });
     if (result) return { path: result.path ?? result.worktreePath ?? worktreePath, branch: result.branch ?? branch };
-    await execFileAsync('git', ['worktree', 'add', '-b', branch, worktreePath, baseCommit], { cwd: resolve(repo.path) });
+    await execFileAsync('git', ['worktree', 'add', '-b', branch, worktreePath, baseCommit], { cwd: repoPath });
     return { path: worktreePath, branch };
   }
 
@@ -264,18 +251,15 @@ export class RunOrchestrator {
         : Array.isArray(mutationScope) ? mutationScope.includes(repoName(primary)) : mutationScope === repoName(primary));
     invariant(mutationAllowed, `Profile ${name} mutation scope does not allow ${repoName(primary)}`);
     const profileContext = profile.context_scope?.repositories;
-    const selectedContext = contextRepos ?? contextRepo
-      ?? (profileContext === 'all' ? undefined : profileContext);
-    if (selectedContext && selectedContext !== 'none') {
-      const requested = Array.isArray(selectedContext) ? selectedContext : [selectedContext];
-      const missing = requested.filter((name) => !repos.some((item) => repoName(item) === name));
-      if (missing.length) throw new WorkspaceError(`Context repository not found: ${missing.join(', ')}`);
-    }
-    const context = selectedContext === 'none'
-      ? []
-      : selectedContext
-        ? repos.filter((item) => (Array.isArray(selectedContext) ? selectedContext : [selectedContext]).includes(repoName(item)))
-        : repos.filter((item) => item !== primary && item.context !== false);
+    const explicitContext = contextRepos ?? contextRepo;
+    const selectedContext = explicitContext ?? profileContext ?? 'none';
+    const selectAll = explicitContext == null && selectedContext === 'all';
+    const requested = selectedContext === 'none' || selectAll ? [] : [selectedContext].flat();
+    const repositoryNames = new Set(repos.map(repoName));
+    const missing = requested.filter((item) => !repositoryNames.has(item));
+    if (missing.length) throw new WorkspaceError(`Context repository not found: ${missing.join(', ')}`);
+    const selectedNames = new Set(requested);
+    const context = repos.filter((item) => selectAll ? item.context !== false : selectedNames.has(repoName(item)));
     const contextOnly = context.filter((item) => item !== primary);
     if (profileContext && profileContext !== 'all') {
       const permitted = profileContext === 'none' ? [] : Array.isArray(profileContext) ? profileContext : [profileContext];
@@ -307,36 +291,37 @@ export class RunOrchestrator {
       }
       await this.#transition(run, 'PREPARING');
       const snapshot = await this.#snapshot([primary, ...contextOnly], resolvedContext);
-      await this.#update(run, { snapshot });
+      // Composition already supplies selected shared context.
+      const workspaceContextPath = resolvedContext ? null : await this.#materializeWorkspaceContext(run);
+      if (workspaceContextPath) snapshot.context.sha256 = await hashContextDirectory(workspaceContextPath);
+      await this.#update(run, { snapshot, contextPaths: workspaceContextPath ? [workspaceContextPath] : [] });
       await this.#event(run, 'run.snapshot', snapshot);
       const primarySnap = snapshot.repos.find((item) => item.name === repoName(primary));
       const primaryPath = resolve(this.workspace?.root ?? process.cwd(), primary.path);
-      if (await this.#dirty(primaryPath)) throw new WorkspaceError(`Primary repository ${repoName(primary)} has uncommitted changes`);
       for (const item of snapshot.repos) {
         await invoke(this.store, ['addRunRepository', 'saveRunRepository'], run.id, {
           repoName: item.name, name: item.name, path: item.path, role: item.role,
           mutation: item.name === repoName(primary), context: item.name !== repoName(primary), baseCommit: item.commit,
         });
       }
-      worktree = await this.#worktree({ run, repo: primary, baseCommit: primarySnap.commit, allowDirtyCanonical: await this.#workspaceOnlyDirty(primaryPath) });
-      // Composition already supplies selected shared context; do not copy unselected files or private data.
-      const workspaceContextPath = resolvedContext ? null : await this.#materializeWorkspaceContext(run);
-      const contextMaterializations = [];
-      for (const item of contextOnly) {
-        const itemSnapshot = snapshot.repos.find((entry) => entry.name === repoName(item));
-        const contextPath = await this.#contextWorktree({ run, repo: item, baseCommit: itemSnapshot.commit });
-        contextMaterializations.push({ repo: item, path: contextPath });
-        await invoke(this.store, ['addRunRepository', 'saveRunRepository'], run.id, {
-          repoName: repoName(item), name: repoName(item), path: itemSnapshot.path, role: item.role,
-          mutation: false, context: true, baseCommit: itemSnapshot.commit, worktreePath: contextPath,
-        });
-      }
-      const contextPaths = [workspaceContextPath, ...contextMaterializations.map((item) => item.path)].filter(Boolean);
-      await this.#update(run, { worktree: worktree.path, branch: worktree.branch, contextPaths });
+      worktree = await this.#worktree({ run, repo: primary, baseCommit: primarySnap.commit });
+      await this.#update(run, { worktree: worktree.path, branch: worktree.branch });
       await invoke(this.store, ['addRunRepository', 'saveRunRepository'], run.id, {
         repoName: repoName(primary), name: repoName(primary), path: primarySnap.path, role: primary.role,
         mutation: true, context: false, baseCommit: primarySnap.commit, worktreePath: worktree.path,
       });
+      const snapshotsByName = new Map(snapshot.repos.map((entry) => [entry.name, entry]));
+      const contextMaterializations = await mapRunRepositories(contextOnly, async (item) => {
+        const itemSnapshot = snapshotsByName.get(repoName(item));
+        const contextPath = await this.#contextWorktree({ run, repo: item, baseCommit: itemSnapshot.commit });
+        await invoke(this.store, ['addRunRepository', 'saveRunRepository'], run.id, {
+          repoName: repoName(item), name: repoName(item), path: itemSnapshot.path, role: item.role,
+          mutation: false, context: true, baseCommit: itemSnapshot.commit, worktreePath: contextPath,
+        });
+        return { repo: item, path: contextPath, baseCommit: itemSnapshot.commit };
+      });
+      const contextPaths = [workspaceContextPath, ...contextMaterializations.map((item) => item.path)].filter(Boolean);
+      await this.#update(run, { contextPaths });
       const allocations = [];
       const requestedPorts = [
         ...(profile.ports ?? profile.resources?.ports ?? []),
@@ -375,10 +360,11 @@ export class RunOrchestrator {
           ?? (result.exitCode == null ? 'unknown process error' : `exit code ${result.exitCode}`);
         throw new WorkspaceError(`Agent process failed: ${detail}`);
       }
-      for (const item of contextMaterializations) {
-        const dirty = await invoke(this.git, ['isDirty', 'dirty'], item.path);
-        if (dirty) throw new WorkspaceError(`Agent modified context-only repository ${repoName(item.repo)}; isolated worktree preserved`);
-      }
+      await mapRunRepositories(contextMaterializations, async (item) => {
+        const changed = await this.git?.contextChanged?.({ worktreePath: item.path, baseCommit: item.baseCommit })
+          ?? await invoke(this.git, ['isDirty', 'dirty'], item.path);
+        if (changed) throw new WorkspaceError(`Agent modified context-only repository ${repoName(item.repo)}; isolated worktree preserved`);
+      });
       candidate = await this.#commitCandidate(run, primary, worktree, primarySnap.commit);
       candidate.runId = run.id;
       candidate.status = 'PENDING';

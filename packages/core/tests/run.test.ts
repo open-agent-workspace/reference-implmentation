@@ -37,9 +37,9 @@ function fixtures() {
   return { records, candidates, gitCalls, store, git, resources, agent, workspace, runtimeDir: '/tmp/runtime', get profileLease() { return profileLease; } };
 }
 
-test('run snapshots all repos but creates one writable primary worktree', async () => {
+test('a profile can opt into all eligible context while writing to one worktree', async () => {
   const f: any = fixtures();
-  const orchestrator = new RunOrchestrator({ ...f, profileResolver: async () => ({ name: 'coder', concurrency: 'allow', ports: [{ name: 'PORT' }] }), runtimeDir: '/tmp/runtime' });
+  const orchestrator = new RunOrchestrator({ ...f, profileResolver: async () => ({ name: 'coder', concurrency: 'allow', context_scope: { repositories: 'all' }, ports: [{ name: 'PORT' }] }), runtimeDir: '/tmp/runtime' });
   const run = await orchestrator.execute({ profile: 'coder', prompt: 'fake task', noIntegrate: true });
   assert.equal(run.status, 'CANDIDATE');
   assert.deepEqual(run.snapshot.repos.map((item) => item.name), ['primary', 'secondary']);
@@ -90,7 +90,7 @@ test('context-only repository mutation fails the Run and preserves the worktree'
     profileResolver: async () => ({ name: 'coder', concurrency: 'allow' }),
   });
   await assert.rejects(
-    () => orchestrator.execute({ profile: 'coder', prompt: 'unsafe context edit', noIntegrate: true }),
+    () => orchestrator.execute({ profile: 'coder', prompt: 'unsafe context edit', contextRepos: ['secondary'], noIntegrate: true }),
     /modified context-only repository secondary/,
   );
   assert.equal(f.records[0].status, 'FAILED');
@@ -132,8 +132,8 @@ test('reconcile marks an active Run orphaned when its owned process disappears',
 test('only selected repositories are snapshotted; unavailable unrelated registrations cannot block a narrow Run', async () => {
   const f: any = fixtures();
   f.git.head = async (path) => { if (path.includes('secondary')) throw new Error('unavailable'); return 'base'; };
-  const runner = new RunOrchestrator({ ...f, profileResolver: async () => ({ name: 'coder', context_scope: { repositories: 'none' } }) });
-  const run = await runner.execute({ profile: 'coder', repo: 'primary', contextRepos: 'none', noIntegrate: true });
+  const runner = new RunOrchestrator({ ...f, profileResolver: async () => ({ name: 'coder' }) });
+  const run = await runner.execute({ profile: 'coder', repo: 'primary', noIntegrate: true });
   assert.deepEqual(run.snapshot.repos.map((item) => item.name), ['primary']);
 });
 
