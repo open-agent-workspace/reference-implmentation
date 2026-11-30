@@ -106,14 +106,41 @@ outputs from eligible integrated or context worktrees, so review those paths
 before applying it. Cleanup preserves locks, local changes, and unexpected
 commits. Run records, Candidate commits, and logs remain available.
 
-To measure setup latency, Git worktree creation, and retained disk use with a
-deterministic command agent in temporary repositories:
+### Benchmark worktrees
+
+Run the benchmark from the reference repository root after installing its
+dependencies. It requires Python 3, Node, Git and `du`. The command builds the
+current checkout and emits one JSON record per case.
 
 ```bash
-python3 scripts/benchmark-worktrees.py packages/cli/bin/ws.js
+pnpm bench:worktrees
+pnpm bench:worktrees --quick --verify
+pnpm bench:worktrees --output /tmp/ws-worktrees-current.jsonl
 ```
 
-Pass a second built CLI path to compare revisions.
+The full run uses 1,000 tracked files per repo, one warm-up, seven timed
+integrations, and a separate traced Run per case. The fixture agent writes one
+file. The report includes raw samples, median latency, Git invocations,
+worktrees created per Run, and Git-registered worktrees and disk usage retained
+after the warm-up and timed Runs. Reports include toolchain versions and the
+checkout HEAD where available. Fixtures use temporary repositories and isolated Git
+configuration. `--quick --verify` is a smoke check with smaller fixtures and
+one timed Run per case. It checks worktree creation and retention counts.
+
+Compare two already-built checkouts on the same machine by passing their CLI
+entrypoints in baseline-first order. `--output` saves a new JSON Lines file
+alongside stdout. Use a fresh filename for each report.
+
+```bash
+python3 scripts/benchmark-worktrees.py \
+  /path/to/baseline/packages/cli/bin/ws.js \
+  packages/cli/bin/ws.js --output /tmp/ws-worktrees-comparison.jsonl
+```
+
+Keep both checkouts and the temporary fixtures on comparable filesystems and
+minimize other activity while measuring latency. Use the recorded worktree
+counts for automated regression checks. Use repeated timing samples to
+evaluate latency changes.
 
 Use `pnpm check` for the TypeScript 7 build and all unit/integration tests, or
 `pnpm test:coverage` to include Node's source coverage report. The executable

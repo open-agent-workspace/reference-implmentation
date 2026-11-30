@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @agentic-workspace/core build && pnpm --filter @agentic-workspace/cli build",
+    "bench:worktrees": "pnpm build >&2 && python3 scripts/benchmark-worktrees.py",
     "check": "pnpm build && pnpm -r test",
     "clean": "pnpm -r clean",
     "test": "pnpm build && pnpm -r test",
