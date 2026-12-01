@@ -1,6 +1,7 @@
 import {
   assertGitRepository,
   currentBranch,
+  gitCommonDirectory,
   headCommit,
   isDirty,
   isPromotedKnowledgeChange,
@@ -9,6 +10,8 @@ import {
 } from '../git.js';
 import { WorkspaceError } from '../errors.js';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 export class IntegrationError extends WorkspaceError {
   [key: string]: any;
@@ -63,6 +66,24 @@ export async function withIntegrationLock(store, key, fn) {
   throw new WorkspaceError('Operational store does not provide withLock or acquireLock/releaseLock');
 }
 
+// SQLite holds an OS lock across the full integration and releases it on process exit.
+async function withRepositoryIntegrationLock(commonDir: string, fn) {
+  const lock = new DatabaseSync(join(commonDir, 'ws-integration.sqlite'));
+  try {
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      if (error.errcode === 5 || error.errcode === 6) {
+        throw new IntegrationError('Another workspace is integrating into this repository', { phase: 'preflight', cause: error });
+      }
+      throw error;
+    }
+    return await fn();
+  } finally {
+    lock.close();
+  }
+}
+
 function candidateValue(candidate, key, fallback = undefined) {
   return candidate?.[key] ?? fallback;
 }
@@ -73,7 +94,7 @@ async function hasUnsafeCanonicalChanges(repoPath) {
 }
 
 /**
- * Integrate a finalized Candidate while holding a per-repository store lock.
+ * Integrate a finalized Candidate under workspace and shared repository locks.
  * Rebase and merge deliberately occur in separate working trees: the
  * candidate worktree is allowed to enter a conflict state and is left there
  * for inspection if anything fails. No abort, reset, or cleanup is attempted.
@@ -96,7 +117,13 @@ export async function integrateCandidate({
   const candidateBranch = branch ?? candidateValue(candidateRecord, 'branch');
   const lockKey = `integration:${canonical}`;
 
-  return withIntegrationLock(store, lockKey, async () => {
+  const commonDir = await gitCommonDirectory(canonical);
+  if (await gitCommonDirectory(candidateWorktree) !== commonDir) {
+    throw new IntegrationError('Candidate and target checkouts belong to different Git repositories', {
+      phase: 'preflight', candidate: candidateRecord,
+    });
+  }
+  return withIntegrationLock(store, lockKey, () => withRepositoryIntegrationLock(commonDir, async () => {
     if (await hasUnsafeCanonicalChanges(canonical)) {
       throw new IntegrationError(`Canonical checkout is dirty: ${canonical}`, {
         phase: 'preflight',
@@ -183,7 +210,7 @@ export async function integrateCandidate({
       resultCommit,
       status: 'INTEGRATED',
     };
-  });
+  }));
 }
 
 export const integrate = integrateCandidate;

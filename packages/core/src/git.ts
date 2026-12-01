@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { access } from 'node:fs/promises';
+import { access, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { WorkspaceError } from './errors.js';
@@ -213,4 +213,29 @@ export async function snapshotRepositories(repositories) {
   return Promise.all(repositories.map((repository) => snapshotRepository(
     typeof repository === 'string' ? repository : repository.path,
   )));
+}
+
+/** The on-disk identity shared by a main checkout and its linked worktrees. */
+export async function gitCommonDirectory(cwd: string) {
+  const { stdout } = await runGit(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd });
+  return realpath(stdout.replace(/\r?\n$/, ''));
+}
+
+export async function listGitWorktrees(cwd: string) {
+  const { stdout } = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd });
+  return stdout.split('\0\0').filter(Boolean).map((record) => {
+    const fields = new Map<string, string>(record.split('\0').map((field): [string, string] => {
+      const space = field.indexOf(' ');
+      return space < 0 ? [field, ''] : [field.slice(0, space), field.slice(space + 1)];
+    }));
+    return {
+      path: fields.get('worktree'),
+      head: fields.get('HEAD'),
+      branch: fields.get('branch')?.replace(/^refs\/heads\//, ''),
+      bare: fields.has('bare'),
+      detached: fields.has('detached'),
+      locked: fields.has('locked'),
+      prunable: fields.has('prunable'),
+    };
+  });
 }

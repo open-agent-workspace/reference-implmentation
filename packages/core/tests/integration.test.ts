@@ -105,3 +105,33 @@ test('requires a lock API', async (t) => {
   );
 });
 
+
+test('separate workspace stores coordinate integration across linked checkouts', async (t) => {
+  const repo = await repoFixture(t);
+  const sibling = await createWorktree({ repoPath: repo, runId: 'sibling', branchName: 'sibling' });
+  const first = await candidateFixture(t, repo, 'first-workspace', 'first workspace\n');
+  const second = await candidateFixture(t, sibling.worktreePath, 'second-workspace', 'second workspace\n');
+  const entered = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const firstIntegration = integrateCandidate({
+    candidate: first,
+    store: lockStore(),
+    validate: async () => {
+      entered.resolve();
+      await proceed.promise;
+    },
+  });
+  try {
+    await Promise.race([entered.promise, firstIntegration]);
+    await assert.rejects(
+      () => integrateCandidate({ candidate: second, store: lockStore() }),
+      /Another workspace is integrating into this repository/,
+    );
+  } finally {
+    proceed.resolve();
+    await firstIntegration;
+  }
+  assert.equal((await integrateCandidate({ candidate: second, store: lockStore() })).status, 'INTEGRATED');
+  assert.equal(await readFile(path.join(repo, 'README.md'), 'utf8'), 'first workspace\n');
+  assert.equal(await readFile(path.join(sibling.worktreePath, 'README.md'), 'utf8'), 'second workspace\n');
+});

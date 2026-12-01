@@ -13,7 +13,8 @@ import { dirname, isAbsolute, join, normalize, parse, relative, resolve } from '
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { WorkspaceError, invariant } from './errors.js';
 import { WORKSPACE_VERSION } from './constants.js';
-import { remoteUrl, repositoryRoot, runGit } from './git.js';
+import { gitCommonDirectory, listGitWorktrees, remoteUrl, repositoryRoot, runGit } from './git.js';
+import { checkoutRegistrations, localBindings, registerCheckout } from './local-checkouts.js';
 import { writeWorkspaceAgentFiles } from './agent-guidance.js';
 import { initializeSystemRegistries } from './system.js';
 
@@ -146,11 +147,11 @@ export function loadWorkspace(rootOrStart = process.cwd()) {
   const workspace: any = { root, workspaceDir, configPath, config };
   // Keep the durable manifest portable while exposing resolved paths to
   // runtime consumers (RunOrchestrator and providers).
+  workspace.checkoutBindings = localBindings(workspace);
   workspace.repositories = config.repositories.map((repository) => ({
     ...repository,
-    path: repository.path === undefined || repository.path === null
-      ? undefined
-      : realpathOrResolve(repository.path, root),
+    path: workspace.checkoutBindings.get(repository.name)?.checkout
+      ?? (repository.path == null ? undefined : realpathOrResolve(repository.path, root)),
   }));
   workspace.getAgentProfile = (name) => loadAgentProfile(workspace, name);
   workspace.getAgent = workspace.getAgentProfile;
@@ -287,12 +288,14 @@ export async function addRepository(workspaceOrRoot, repositoryPath, options: an
     role,
     context: repositoryOptions.context ?? true,
   };
+  const commonDir = path ? await gitCommonDirectory(path) : undefined;
   repositories.push(repository);
   writeConfig(workspace, workspace.config);
   if (Array.isArray(workspace.repositories)) {
     workspace.repositories.push({ ...repository, path });
   }
   writeWorkspaceAgentFiles(workspace);
+  if (path) registerCheckout(workspace, repository, path, commonDir, false);
   return repository;
 }
 
@@ -312,6 +315,115 @@ export const repoList = listRepositories;
 function repositoryByName(workspace, name) {
   const normalized = normalizedName(name);
   return workspace.config.repositories.find((repository) => normalizedName(repository.name) === normalized);
+}
+
+function requireRepository(workspace, name) {
+  const repository = repositoryByName(workspace, name);
+  invariant(repository, `Repository not found: ${name}`);
+  return repository;
+}
+
+function runtimeRepository(workspace, name) {
+  return workspace.repositories.find((entry) => entry.name === name);
+}
+
+async function checkoutRoot(path: string) {
+  const root = await gitRoot(path);
+  invariant(root === realpathSync(path), `Expected a Git checkout root: ${path}`);
+  return root;
+}
+
+async function verifyCheckout(workspace, repository, path: string) {
+  const checkout = await checkoutRoot(path);
+  const commonDir = await gitCommonDirectory(checkout);
+  const bound = workspace.checkoutBindings.get(repository.name);
+  invariant(!bound || bound.common_dir === commonDir,
+    `Bound checkout references different Git storage: ${path}; use ws repo bind to update it`);
+  return { checkout, commonDir };
+}
+
+function setCheckoutBinding(workspace, repository, checkout: string, commonDir: string) {
+  registerCheckout(workspace, repository, checkout, commonDir, true);
+  workspace.checkoutBindings = localBindings(workspace);
+  runtimeRepository(workspace, repository.name).path = checkout;
+  return { ...repository, path: checkout, common_dir: commonDir };
+}
+
+/** Use an existing working directory without changing the workspace manifest. */
+export async function bindRepository(workspaceOrRoot, name: string, path: string) {
+  const workspace = configFor(workspaceOrRoot);
+  const repository = requireRepository(workspace, name);
+  const checkout = await checkoutRoot(path);
+  const origin = await remoteUrl(checkout);
+  invariant(!repository.url || repository.url === origin,
+    `Checkout origin does not match the declared URL for ${repository.name}: ${checkout}`);
+  return setCheckoutBinding(workspace, repository, checkout, await gitCommonDirectory(checkout));
+}
+
+async function reusableCheckout(repository) {
+  if (!repository.url) return;
+  const sources = new Map<string, string>();
+  for (const row of checkoutRegistrations({ url: repository.url })) {
+    if (sources.has(row.common_dir) || !existsSync(row.checkout)) continue;
+    try {
+      const checkout = await checkoutRoot(row.checkout);
+      if (await gitCommonDirectory(checkout) !== row.common_dir || await remoteUrl(checkout) !== repository.url) continue;
+      const [main] = await listGitWorktrees(checkout);
+      if (main && !main.bare && !main.prunable && !main.detached && existsSync(main.path)) {
+        sources.set(row.common_dir, await checkoutRoot(main.path));
+      }
+    } catch (error) {
+      if (!(error instanceof WorkspaceError) && error.code !== 'ENOENT') throw error;
+    }
+  }
+  invariant(sources.size <= 1,
+    `Multiple local checkouts match ${repository.name}: ${[...sources.values()].join(', ')}. Use ws repo bind to choose one.`);
+  return sources.values().next().value;
+}
+
+async function availableCheckout(workspace, repository) {
+  const current = runtimeRepository(workspace, repository.name).path;
+  if (current && existsSync(current)) return current;
+  invariant(!workspace.checkoutBindings.has(repository.name),
+    `Bound checkout is unavailable: ${current}; use ws repo bind to update it`);
+  return reusableCheckout(repository);
+}
+
+/** Enumerate Git worktrees and annotate them with live workspace registrations. */
+export async function repositoryWorktrees(workspaceOrRoot, name: string) {
+  const workspace = configFor(workspaceOrRoot);
+  const repository = requireRepository(workspace, name);
+  const current = runtimeRepository(workspace, repository.name).path;
+  const path = await availableCheckout(workspace, repository);
+  invariant(path, `No checkout available for ${repository.name}`);
+  const { checkout, commonDir } = await verifyCheckout(workspace, repository, path);
+  const registrations = checkoutRegistrations({ commonDir });
+  const root = realpathSync(workspace.root);
+  return (await listGitWorktrees(checkout)).map((worktree) => {
+    const workspaces = registrations.filter((row) => row.checkout === worktree.path)
+      .map((row) => ({ root: row.workspace_root, name: row.workspace_name, repository: row.name }));
+    const selected = current === worktree.path;
+    if (selected && !workspaces.some((row) => row.root === root && row.repository === repository.name)) {
+      workspaces.push({ root, name: workspace.config.name, repository: repository.name });
+    }
+    return { ...worktree, current: selected, workspaces };
+  });
+}
+
+/** Create one branch checkout on request and bind it as this workspace's checkout. */
+export async function createRepositoryWorktree(workspaceOrRoot, name: string, options: { branch: string; base?: string; path?: string }) {
+  const { branch, base = 'HEAD' } = options;
+  invariant(branch && !branch.startsWith('-'), 'A new worktree branch is required');
+  const workspace = configFor(workspaceOrRoot);
+  const repository = requireRepository(workspace, name);
+  const source = await availableCheckout(workspace, repository);
+  invariant(source, `No checkout available for ${repository.name}. Bind an existing checkout or run ws repo sync first.`);
+  const { checkout, commonDir } = await verifyCheckout(workspace, repository, source);
+  const destination = repositoryDestination(workspace, repository.name, options.path);
+  invariant(existingDirectoryKind(destination) === 'missing', `Worktree destination already exists: ${destination}`);
+  const { stdout } = await runGit(['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`], { cwd: checkout });
+  await runGit(['worktree', 'add', '-b', branch, '--', destination, stdout.trim()], { cwd: checkout });
+  return setCheckoutBinding(workspace, repository, await checkoutRoot(destination), commonDir);
 }
 
 function repositoryDestination(workspace, name, requestedPath = undefined) {
@@ -358,7 +470,7 @@ function repositoryManifestPath(workspace, destination) {
   return portableRepositoryPath(workspace, destination);
 }
 
-function updateMaterializedRepository(workspace, repository, destination, url) {
+async function updateMaterializedRepository(workspace, repository, destination, url) {
   const path = repositoryManifestPath(workspace, destination);
   if (repository.path !== path) repository.path = path;
   if (url && repository.url !== url) repository.url = url;
@@ -368,6 +480,7 @@ function updateMaterializedRepository(workspace, repository, destination, url) {
   if (runtime) runtime.path = destination;
   writeConfig(workspace, workspace.config);
   writeWorkspaceAgentFiles(workspace);
+  registerCheckout(workspace, repository, destination, await gitCommonDirectory(destination), false);
   return { ...repository, path: destination };
 }
 
@@ -402,6 +515,7 @@ export async function cloneRepository(workspaceOrRoot, url, options: any = {}) {
       const configuredPath = registered.path === undefined
         ? undefined
         : realpathOrResolve(registered.path, workspace.root);
+      invariant(!workspace.checkoutBindings.has(name), `Repository already has a local binding: ${name}`);
       invariant(!configuredPath || configuredPath === destination,
         `Repository name already registered at another path: ${name}`);
       return updateMaterializedRepository(workspace, registered, destination, source);
@@ -416,80 +530,51 @@ export async function cloneRepository(workspaceOrRoot, url, options: any = {}) {
 export const cloneRepo = cloneRepository;
 export const cloneRepositoryFromUrl = cloneRepository;
 
-/** Materialize one URL-backed manifest entry into `repos/<name>`. */
+/** Resolve one declared repository, sharing an unambiguous local source when available. */
 export async function materializeRepository(workspaceOrRoot, repositoryOrName, options: any = {}) {
   const workspace = configFor(workspaceOrRoot);
-  let repository = repositoryOrName;
-  if (typeof repositoryOrName === 'string') repository = repositoryByName(workspace, repositoryOrName);
+  const repository = typeof repositoryOrName === 'string'
+    ? requireRepository(workspace, repositoryOrName)
+    : (repositoryOrName?.name ? repositoryByName(workspace, repositoryOrName.name) : undefined) ?? repositoryOrName;
   invariant(repository && typeof repository === 'object', 'Repository manifest entry is required');
-  const registered = repository.name ? repositoryByName(workspace, repository.name) : undefined;
-  if (registered) repository = registered;
-  invariant(repository.url, `Repository has no URL to materialize: ${repository.name ?? '(unnamed)'}`);
+  const registered = repository.name && repositoryByName(workspace, repository.name);
+  const bound = registered && workspace.checkoutBindings.get(repository.name);
+  const current = bound?.checkout ?? (repository.path == null ? undefined : resolve(workspace.root, repository.path));
+  if (current && existsSync(current)) {
+    const { checkout, commonDir } = await verifyCheckout(workspace, repository, current);
+    if (registered && !bound) registerCheckout(workspace, repository, checkout, commonDir, false);
+    return { ...repository, path: checkout, materialized: false };
+  }
+  invariant(!bound, `Bound checkout is unavailable: ${bound?.checkout}; use ws repo bind to update it`);
+  invariant(repository.url, current
+    ? `Repository path does not exist and has no URL: ${current}`
+    : `Repository has no path or URL to materialize: ${repository.name ?? '(unnamed)'}`);
   const name = normalizedName(options.name ?? repository.name ?? repositoryNameFromUrl(repository.url));
-  if (repository.path !== undefined && repository.path !== null) {
-    const configuredPath = resolve(workspace.root, String(repository.path));
-    if (existsSync(configuredPath)) {
-      const kind = existingDirectoryKind(configuredPath);
-      invariant(kind === 'directory',
-        `Repository destination is unsafe (expected a Git directory): ${configuredPath}`);
-      const configuredRoot = await gitRoot(configuredPath);
-      // Existing checkouts are allowed to remain where they are; this API is
-      // for missing entries and must not silently relocate a live checkout.
-      return { ...repository, path: configuredRoot, materialized: false };
+  if (registered && !options.path) {
+    const shared = await reusableCheckout(repository);
+    if (shared) {
+      const binding = setCheckoutBinding(workspace, repository, shared, await gitCommonDirectory(shared));
+      return { ...binding, materialized: false, reused: true };
     }
   }
   const destination = repositoryDestination(workspace, name, options.path ?? repository.path);
-  const existing = await ensureDestinationRepository(destination);
-  if (!existing) {
+  if (!(await ensureDestinationRepository(destination))) {
     await runGit(['clone', '--', String(repository.url), destination], { cwd: workspace.root });
   }
-  if (!registered) {
-    // URL-only entries passed directly to this API are first registered; this
-    // also preserves role/context fields supplied by the manifest-shaped value.
-    return addRepository(workspace, destination, { ...repository, ...options, name, url: repository.url });
-  }
-  return updateMaterializedRepository(workspace, registered, destination, String(repository.url));
+  const result = registered
+    ? await updateMaterializedRepository(workspace, registered, destination, String(repository.url))
+    : await addRepository(workspace, destination, { ...repository, ...options, name, url: repository.url });
+  return { ...result, path: destination, materialized: true };
 }
 
 export const materializeRepo = materializeRepository;
 
-/** Materialize every missing URL-backed repository in manifest order. */
+/** Resolve every repository in manifest order. */
 export async function materializeMissingRepositories(workspaceOrRoot = process.cwd(), options: any = {}) {
   const workspace = configFor(workspaceOrRoot);
   const results = [];
-  for (const repository of [...workspace.config.repositories]) {
-    const configuredPath = repository.path === undefined || repository.path === null
-      ? undefined
-      : realpathOrResolve(repository.path, workspace.root);
-    if (configuredPath && existsSync(configuredPath)) {
-      // A configured path that exists must still be a Git repository. This
-      // catches accidental files before an agent attempts to use the entry.
-      invariant(existingDirectoryKind(configuredPath) === 'directory',
-        `Repository destination is unsafe (expected a real Git directory): ${configuredPath}`);
-      await gitRoot(configuredPath);
-      results.push({ ...repository, path: configuredPath, materialized: false });
-      continue;
-    }
-    if (!repository.url) {
-      if (configuredPath) {
-        throw new WorkspaceError(`Repository path does not exist and has no URL: ${configuredPath}`);
-      }
-      throw new WorkspaceError(`Repository has no path or URL to materialize: ${repository.name}`);
-    }
-    if (repository.path !== undefined && repository.path !== null) {
-      const configuredPath = resolve(workspace.root, String(repository.path));
-      const expectedPath = repositoryDestination(
-        workspace,
-        normalizedName(repository.name),
-        repository.path,
-      );
-      invariant(configuredPath === expectedPath,
-        `Unsafe repository destination: ${configuredPath}; expected ${expectedPath}`);
-    }
-    results.push({
-      ...(await materializeRepository(workspace, repository, options)),
-      materialized: true,
-    });
+  for (const repository of workspace.config.repositories) {
+    results.push(await materializeRepository(workspace, repository, options));
   }
   return results;
 }

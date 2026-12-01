@@ -24,6 +24,9 @@ import {
   RunOrchestrator,
   openStore,
   addRepository,
+  bindRepository,
+  createRepositoryWorktree,
+  repositoryWorktrees,
   cloneRepository,
   createAgentProfile,
   discoverWorkspace,
@@ -31,7 +34,6 @@ import {
   initWorkspace,
   installWorkspaceSkill,
   proposeGlobalSkill,
-  listRepositories,
   loadAgentProfile,
   materializeMissingRepositories,
   materializeRepository,
@@ -47,6 +49,7 @@ import {
   FileKnowledgeProvider,
   runGit,
   worktreeStatus,
+  listGitWorktrees,
   discoverResources,
   discoverDependencies,
   loadSystemModel,
@@ -60,6 +63,10 @@ Usage:
   ws init [directory] [--name <name>]
   ws repo add <path> [--name <name>] [--role <role>] [--url <git-url>]
   ws repo clone <git-url> [--name <name>] [--role <role>] [--path <repos/name>]
+  ws repo declare <git-url> [--name <name>] [--role <role>]
+  ws repo bind <name> <checkout> [--json]
+  ws repo worktrees <name> [--json]
+  ws repo worktree <name> --branch <new-branch> [--base <ref>] [--path <repos/name>] [--json]
   ws repo sync [name]
   ws repo list [--json]
   ws compose create [name] [--json]
@@ -226,29 +233,14 @@ async function commandRepoSync(workspace, positionals, options, context) {
   rejectUnknown(options, ['json']);
   if (positionals.length > 3) throw new WorkspaceError('Only one repository name may be supplied to repo sync');
   const requested = positionals[2];
-  const repositories = workspace.config.repositories ?? [];
-  let rows;
-  if (requested === undefined) {
-    rows = await materializeMissingRepositories(workspace);
-  } else {
-    const repository = repositories.find((entry) => String(entry.name).toLowerCase() === String(requested).toLowerCase());
-    if (!repository) throw new WorkspaceError(`Repository not found: ${requested}`);
-    const configuredPath = repository.path === undefined || repository.path === null
-      ? undefined
-      : resolve(workspace.root, repository.path);
-    if (configuredPath && await pathExists(configuredPath)) {
-      await repositoryRoot(configuredPath);
-      rows = [{ ...repository, path: configuredPath, materialized: false }];
-    } else {
-      rows = [{ ...(await materializeRepository(workspace, repository)), materialized: true }];
-    }
-  }
-  generateWorkspaceAgentFiles(workspace);
+  const rows = requested
+    ? [await materializeRepository(workspace, requested)]
+    : await materializeMissingRepositories(workspace);
   output(rows, options, context);
 }
 
 async function commandRepo(positionals, options, context) {
-  const action = requirePositional(positionals, 1, 'repo action (add, clone, sync, or list)');
+  const action = requirePositional(positionals, 1, 'repo action');
   const workspace = discoverWorkspace(context.cwd);
   if (action === 'add') {
     rejectUnknown(options, ['name', 'role', 'url', 'json']);
@@ -261,6 +253,35 @@ async function commandRepo(positionals, options, context) {
     });
     generateWorkspaceAgentFiles(workspace);
     output(repository, options, context);
+    return;
+  }
+  if (action === 'declare') {
+    rejectUnknown(options, ['name', 'role', 'json']);
+    if (positionals.length !== 3) throw new WorkspaceError('Usage: ws repo declare <git-url>');
+    const url = requirePositional(positionals, 2, 'Git repository URL');
+    output(await addRepository(workspace, undefined, { url, name: options.name, role: options.role }), options, context);
+    return;
+  }
+  if (action === 'bind') {
+    rejectUnknown(options, ['json']);
+    if (positionals.length !== 4) throw new WorkspaceError('Usage: ws repo bind <name> <checkout>');
+    output(await bindRepository(workspace, positionals[2], resolve(context.cwd, positionals[3])), options, context);
+    return;
+  }
+  if (action === 'worktrees' || action === 'worktree') {
+    rejectUnknown(options, action === 'worktrees' ? ['json'] : ['branch', 'base', 'path', 'json']);
+    if (positionals.length !== 3) throw new WorkspaceError(`Usage: ws repo ${action} <name>`);
+    const result = action === 'worktrees'
+      ? await repositoryWorktrees(workspace, positionals[2])
+      : await createRepositoryWorktree(workspace, positionals[2], options);
+    if (!options.json && Array.isArray(result)) {
+      output(result.map(({ path, branch, head, current, workspaces }) => ({
+        path, branch, revision: head?.slice(0, 12), current,
+        workspaces: workspaces.map((member) => `${member.name}/${member.repository}`),
+      })), options, context);
+    } else {
+      output(result, options, context);
+    }
     return;
   }
   if (action === 'clone') {
@@ -574,12 +595,11 @@ async function cleanupRunArtifacts({ store, paths, runId, dryRun, automatic = fa
     try {
       if (!repoPath || !expectedCommit) throw new WorkspaceError('Recorded repository or commit is missing');
       const worktree = item.worktree;
-      const { stdout: worktrees } = await runGit(['worktree', 'list', '--porcelain', '-z'], { cwd: repoPath });
-      const entries = worktrees.split('\0\0').map((record) => record.split('\0'));
-      const entry = entries.find(([location]) => location === `worktree ${worktree}`);
+      const entries = await listGitWorktrees(repoPath);
+      const entry = entries.find(({ path }) => path === worktree);
       if (!entry) throw new WorkspaceError('Worktree is not registered with its recorded repository');
       if (entry === entries[0] || worktree === repoPath) throw new WorkspaceError('Refusing to remove canonical checkout');
-      if (entry.some((field) => field === 'locked' || field.startsWith('locked '))) {
+      if (entry.locked) {
         throw new WorkspaceError('Worktree is locked');
       }
       const status = await worktreeStatus(worktree, { includeIgnored: keepIgnored });

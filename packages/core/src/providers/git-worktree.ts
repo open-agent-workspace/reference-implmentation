@@ -7,6 +7,7 @@ import {
   currentBranch,
   headCommit,
   isDirty,
+  listGitWorktrees,
   runGit,
   snapshotRepository,
   worktreeStatus,
@@ -172,8 +173,7 @@ export async function removeWorktree({ repoPath, worktreePath, allowRemoval = fa
   const root = await assertGitRepository(repoPath);
   const target = asPath(worktreePath, 'worktreePath');
   if (target === root) throw new WorkspaceError('Refusing to remove canonical checkout');
-  const { stdout } = await runGit(['worktree', 'list', '--porcelain'], { cwd: root });
-  const registered = stdout.split('\n').some((line) => line === `worktree ${target}`);
+  const registered = (await listGitWorktrees(root)).some(({ path }) => path === target);
   if (!registered) throw new WorkspaceError(`Worktree is not registered with repository: ${target}`);
   const args = ['worktree', 'remove'];
   if (force) args.push('--force');

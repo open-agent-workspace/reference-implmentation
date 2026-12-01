@@ -191,6 +191,10 @@ ports.
   ws init [directory] [--name <name>]
   ws repo add <path> [--name <name>] [--role <role>] [--url <url>]
   ws repo clone <url> [--name <name>] [--role <role>] [--path <repos/name>]
+  ws repo declare <git-url> [--name <name>] [--role <role>]
+  ws repo bind <name> <checkout> [--json]
+  ws repo worktrees <name> [--json]
+  ws repo worktree <name> --branch <new-branch> [--base <ref>] [--path <repos/name>] [--json]
   ws repo sync [name]
   ws repo list
   ws discover [--system <id>] [--layer <id>] [--kind <kind>] [--json]
@@ -291,10 +295,51 @@ repositories:
     context: true
 ```
 
-`ws repo sync [name]` uses the recorded URL to clone a missing checkout. It
-verifies but deliberately leaves an existing checkout unchanged, so it never
-fetches over or otherwise disturbs local work. Independent repositories do
-not become one atomic update.
+### Share a checkout across local workspaces
+
+Declare a repository to add it to workspace discovery without cloning.
+Bind one workspace to an existing clone, and let the other reuse it.
+
+```sh
+# From workspace A
+ws repo declare git@github.com:acme/api.git --name api
+ws repo bind api ~/dev/api
+
+# From workspace B
+ws repo declare git@github.com:acme/api.git --name api
+ws repo sync api
+ws repo worktrees api
+```
+
+`ws repo sync` keeps an available checkout in place. For a missing checkout it
+reuses the main checkout of one registered Git repository with the exact
+declared origin URL. If multiple clones match, choose one with `ws repo bind`.
+If no match is available, sync clones into the workspace. Run sync in an older
+workspace to record its existing checkout for reuse.
+
+The local registry lives in `$XDG_STATE_HOME/ws` or
+`~/.local/state/ws`. Set `WS_LOCAL_STATE_DIR` to choose a different state
+directory. Local bindings take precedence over manifest paths without adding
+machine-specific paths to the manifest. If a bound checkout moves or becomes
+unavailable, use `ws repo bind` to point the workspace at its new location.
+
+Workspaces that reference the same checkout see the same working files and
+branch. Create a linked worktree when a workspace needs its own files and
+branch. The command creates a new branch, defaults to the source checkout's
+`HEAD`, and binds the new checkout to the current workspace.
+
+```sh
+ws repo worktree api --branch workspace-b/api --base main
+ws repo worktrees api
+```
+
+`ws repo worktrees` reads Git's worktree inventory and shows which workspaces are
+registered at each path. It creates no checkout. A bounded Run still gets its
+own writable worktree and creates detached worktrees for context repositories
+explicitly selected for that Run. Workspace edit checkouts are outside Run
+cleanup. Candidate integrations across linked checkouts share a lock in the
+Git common directory. If the lock is busy, the Candidate can be retried with
+`ws integrate`.
 
 ## The two agent contexts
 

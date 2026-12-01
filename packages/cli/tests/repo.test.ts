@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -112,4 +112,91 @@ test('generate refreshes workspace files without removing user-authored AGENTS c
   assert.match(await readFile(agentsPath, 'utf8'), /# Local rules/);
   assert.equal(await exists(join(workspace, '.agents', 'skills', 'workspace-navigation', 'agents', 'openai.yaml')), true);
   assert.equal(await exists(join(workspace, '.agents', 'skills', 'workspace-runs', 'agents', 'openai.yaml')), true);
+});
+
+test('workspaces reuse a checkout, see each other, and add worktrees only on request', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'ws-shared-checkouts-'));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const previousState = process.env.WS_LOCAL_STATE_DIR;
+  process.env.WS_LOCAL_STATE_DIR = join(parent, 'state');
+  t.after(() => {
+    if (previousState === undefined) delete process.env.WS_LOCAL_STATE_DIR;
+    else process.env.WS_LOCAL_STATE_DIR = previousState;
+  });
+
+  const { bare, source } = await fixture(parent, 'shared repo');
+  const alpha = join(parent, 'alpha');
+  const beta = join(parent, 'beta');
+  const json = async (workspace, ...args) => JSON.parse(await runWs(workspace, [...args, '--json']));
+  const inventory = (workspace) => json(workspace, 'repo', 'worktrees', 'app');
+  const manifest = (workspace) => join(workspace, '.workspace', 'workspace.yaml');
+  for (const workspace of [alpha, beta]) {
+    await mkdir(workspace);
+    await runWs(workspace, ['init']);
+    await runWs(workspace, ['repo', 'declare', bare, '--name', 'app']);
+  }
+
+  const originalAlpha = await readFile(manifest(alpha), 'utf8');
+  const originalBeta = await readFile(manifest(beta), 'utf8');
+  await assert.rejects(() => inventory(beta), /No checkout available/);
+  await runWs(alpha, ['repo', 'bind', 'app', source]);
+  assert.equal((await inventory(beta)).length, 1, 'discovery works before a workspace binds');
+  assert.equal((await json(beta, 'repo', 'list'))[0].path, undefined, 'discovery does not bind');
+  const [sync] = await json(beta, 'repo', 'sync');
+  assert.equal(sync.path, source);
+  assert.equal(sync.reused, true);
+  assert.equal(sync.materialized, false);
+  assert.equal(await exists(join(beta, 'repos', 'app')), false);
+  const shared = await inventory(alpha);
+  assert.equal(shared.length, 1);
+  assert.deepEqual(shared[0].workspaces.map(({ name }) => name), ['alpha', 'beta']);
+  assert.equal((await json(beta, 'validate')).valid, true);
+
+  const linked = await json(beta, 'repo', 'worktree', 'app', '--branch', 'beta-edit');
+  assert.equal(linked.path, join(beta, 'repos', 'app'));
+  const worktrees = await inventory(alpha);
+  assert.equal(worktrees.length, 2);
+  assert.deepEqual(worktrees.map(({ workspaces }) => workspaces.map(({ name }) => name)), [['alpha'], ['beta']]);
+  assert.equal((await inventory(beta)).find(({ current }) => current).branch, 'beta-edit');
+  assert.equal(await readFile(manifest(alpha), 'utf8'), originalAlpha);
+  assert.equal(await readFile(manifest(beta), 'utf8'), originalBeta);
+
+  await assert.rejects(() => json(beta, 'repo', 'worktree', 'app', '--branch', 'duplicate'), /destination already exists/);
+  await assert.rejects(() => json(beta, 'repo', 'worktree', 'app', '--branch', 'duplicate', '--path', '../escape'), /Unsafe repository destination/);
+  const centralBranch = (await git(source, ['branch', '--show-current'])).stdout.trim();
+  await assert.rejects(() => json(beta, 'repo', 'worktree', 'app', '--branch', centralBranch, '--path', 'repos/duplicate'), /already exists/);
+  const other = await fixture(parent, 'other');
+  await assert.rejects(() => json(beta, 'repo', 'bind', 'app', other.source), /origin does not match/);
+  assert.equal((await inventory(beta)).length, 2);
+
+  const editor = join(parent, 'edit.mjs');
+  await writeFile(editor, "import { writeFileSync } from 'node:fs'; writeFileSync('README.md', 'edited by the Run');\n");
+  await runWs(beta, ['agent', 'add', 'editor', '--command', `node "${editor}"`]);
+  const run = await json(beta, 'run', 'editor', 'make one edit', '--no-integrate');
+  assert.equal(run.status, 'CANDIDATE');
+  assert.equal((await inventory(alpha)).length, 3, 'a writable Run creates one more worktree');
+  const pending = await json(beta, 'cleanup', '--run', run.run);
+  assert.ok(pending.preserved.some((item) => item.candidate === run.candidate));
+  await json(beta, 'integrate', run.candidate);
+  assert.equal((await inventory(alpha)).length, 2, 'integration reclaims the Run worktree');
+  assert.equal(await readFile(join(source, 'README.md'), 'utf8'), 'fixture\n');
+  assert.equal(await readFile(join(linked.path, 'README.md'), 'utf8'), 'edited by the Run');
+
+  // Stale explicit bindings never trigger an extra clone.
+  await git(source, ['worktree', 'remove', linked.path]);
+  await assert.rejects(() => json(beta, 'repo', 'sync', 'app'), /Bound checkout is unavailable/);
+  assert.equal((await inventory(alpha)).length, 1);
+
+  const otherWorkspace = join(parent, 'other-workspace');
+  await mkdir(otherWorkspace);
+  await runWs(otherWorkspace, ['init']);
+  await runWs(otherWorkspace, ['repo', 'clone', bare, '--name', 'app']);
+  const unbound = join(parent, 'unbound');
+  await mkdir(unbound);
+  await runWs(unbound, ['init']);
+  await runWs(unbound, ['repo', 'declare', bare, '--name', 'app']);
+  await assert.rejects(() => json(unbound, 'repo', 'sync', 'app'), /Multiple local checkouts match/);
+  assert.equal(await exists(join(unbound, 'repos', 'app')), false);
+  await runWs(unbound, ['repo', 'bind', 'app', source]);
+  assert.deepEqual((await inventory(unbound))[0].workspaces.map(({ name }) => name), ['alpha', 'unbound']);
 });

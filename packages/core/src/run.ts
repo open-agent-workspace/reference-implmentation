@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { RUN_STATUSES } from './constants.js';
 import { WorkspaceError, invariant } from './errors.js';
 import { isAlive } from './providers/process.js';
-import { currentBranch, isPromotedKnowledgeChange } from './git.js';
+import { currentBranch, gitCommonDirectory, isPromotedKnowledgeChange } from './git.js';
 import { hashContextDirectory } from './providers/knowledge-files.js';
 import { renderCompositionContext, verifyCompositionContext } from './composition-context.js';
 
@@ -161,6 +161,11 @@ export class RunOrchestrator {
     const snapshot = await mapRunRepositories(repos, async (repo: any) => {
       invariant(typeof repo.path === 'string', `Repository has no local checkout: ${repoName(repo)}`);
       const path = resolve(this.workspace?.root ?? process.cwd(), repo.path);
+      const binding = this.workspace?.checkoutBindings?.get(repoName(repo));
+      if (binding) {
+        invariant(await gitCommonDirectory(path) === binding.common_dir,
+          `Bound checkout references different Git storage: ${path}; use ws repo bind to update it`);
+      }
       const revision = await this.git?.revision?.(path);
       const [commit, branch] = revision ? [revision.commit, revision.branch]
         : await Promise.all([this.#head(path), this.#branch(path)]);
